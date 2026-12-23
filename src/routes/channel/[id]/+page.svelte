@@ -2,6 +2,7 @@
 	import VideoCard from '$lib/components/VideoCard.svelte';
 	import MovieCard from '$lib/components/MovieCard.svelte';
 	import SupportLinks from '$lib/components/SupportLinks.svelte';
+	import CastAndCrew from '$lib/components/CastAndCrew.svelte';
 	import { enhance } from '$app/forms';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -208,6 +209,11 @@
 			</button>
 		{/if}
 	</div>
+{/if}
+{#if c.credits}
+	<!-- Shows only: cast and crew from tvshow.nfo, with the crew and rating lines here because this
+	     page has no Metadata panel. -->
+	<div class="mb-6"><CastAndCrew credits={c.credits} details /></div>
 {/if}
 {/if}
 

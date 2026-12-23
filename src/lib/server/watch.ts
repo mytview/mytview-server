@@ -14,10 +14,42 @@ export function getWatch(userId: number, videoId: string): Watch {
 	return row ? { position: row.position, watched: !!row.watched } : { position: 0, watched: false };
 }
 
+const tails = new Map<string, Promise<void>>();
+/** Run `job` once every earlier job for the same key has finished. The watch routes wrap a whole
+ *  write in it (keyed by viewer + video): one write may wait on a file probe while the next does
+ *  not, and a client's "position, then watched" pair must still land in the order it arrived. */
+export function inOrder<T>(key: string, job: () => Promise<T>): Promise<T> {
+	const run = (tails.get(key) ?? Promise.resolve()).then(job);
+	const tail = run.then(
+		() => {},
+		() => {}
+	);
+	tails.set(key, tail);
+	void tail.then(() => {
+		if (tails.get(key) === tail) tails.delete(key);
+	});
+	return run;
+}
+
+/** Does this write let the POSITION decide the watched flag (the rewatch rule below)? True for a
+ *  real mid-video position that says nothing about the flag. The watch routes ask first, so only
+ *  those writes pay for the file's real length (playduration.ts). */
+export function positionDecides(patch: { position?: number; watched?: boolean }): boolean {
+	return patch.watched === undefined && patch.position !== undefined && patch.position > 5;
+}
+
+/**
+ * @param duration the length to judge the position against. The watch routes pass the FILE's real
+ *   one (playduration.ts): a catalog length longer than the file puts the threshold past the last
+ *   frame, and the position reported at the real end would un-watch the video it just finished.
+ *   Omitted = the catalog's (bulk callers such as the Plex import, which never probe files);
+ *   null = unknown, the flag never flips implicitly.
+ */
 export function saveWatch(
 	userId: number,
 	videoId: string,
-	patch: { position?: number; watched?: boolean }
+	patch: { position?: number; watched?: boolean },
+	duration?: number | null
 ): void {
 	const cur = getWatch(userId, videoId);
 	let watched = patch.watched ?? cur.watched;
@@ -31,12 +63,15 @@ export function saveWatch(
 	//    clients mark by, applied server-side, which also re-marks a rewatch that runs to the end
 	//    (the client's own auto-mark skips items it loaded as already-watched).
 	// Unknown duration → no threshold → the flag never flips implicitly.
-	if (patch.watched === undefined && patch.position !== undefined && patch.position > 5) {
-		const row = db().prepare('SELECT duration FROM videos WHERE id = ?').get(videoId) as
-			| { duration: number | null }
-			| undefined;
-		const end = watchedAtSeconds(row?.duration);
-		if (end !== null) watched = patch.position >= end ? true : false;
+	if (positionDecides(patch)) {
+		if (duration === undefined) {
+			const row = db().prepare('SELECT duration FROM videos WHERE id = ?').get(videoId) as
+				| { duration: number | null }
+				| undefined;
+			duration = row?.duration;
+		}
+		const end = watchedAtSeconds(duration);
+		if (end !== null) watched = patch.position! >= end ? true : false;
 	}
 	// Server rule: a watched video has no resume point — force position to 0 so no client leaves a
 	// stale offset behind (and none needs to send position:0 itself).

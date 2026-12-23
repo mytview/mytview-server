@@ -1,7 +1,8 @@
 <script lang="ts">
 	import type { ChannelSummary } from '$lib/types';
 
-	let { channel }: { channel: ChannelSummary } = $props();
+	// `note`: one more line under the count (the person page says what they did on the show).
+	let { channel, note = '' }: { channel: ChannelSummary; note?: string } = $props();
 	const initial = $derived((channel.name || '?').trim().charAt(0).toUpperCase());
 </script>
 
@@ -42,4 +43,7 @@
 		{channel.video_count}
 		{channel.video_count === 1 ? 'video' : 'videos'}
 	</div>
+	{#if note}
+		<div class="mt-0.5 line-clamp-1 text-[12px] text-muted">{note}</div>
+	{/if}
 </a>

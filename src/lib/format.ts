@@ -83,3 +83,27 @@ export function relDate(ts?: number | null, uploadDate?: string | null): string 
 	if (days < 365) return `${Math.floor(days / 30)}mo ago`;
 	return `${Math.floor(days / 365)}y ago`;
 }
+
+/** A title's rating as one short phrase: "IMDb 8.3", "Rotten Tomatoes 83%", or "8.3/10" when the
+ *  metadata does not say whose rating it is. Empty when there is none. The source's display name is
+ *  the server's (contract §Credits), so every client prints the same words. */
+export function fmtRating(
+	r: { value: number; max: number; source: string | null } | null | undefined
+): string {
+	if (!r) return '';
+	const score = r.max === 100 ? `${Math.round(r.value)}%` : String(r.value);
+	if (r.source) return `${r.source} ${score}`;
+	return r.max === 100 ? score : `${score}/${r.max}`;
+}
+
+/** What a person did on a title, as one line under its card (contract §Credits "People"): the
+ *  part they played, then any other job. "Liz Lemon · Writer", "Director", "" when all that is
+ *  known is that they are in the cast. */
+export function fmtCredit(c: { role: string | null; jobs: string[] } | null | undefined): string {
+	if (!c) return '';
+	const parts: string[] = [];
+	if (c.role) parts.push(c.role);
+	if (c.jobs.includes('director')) parts.push('Director');
+	if (c.jobs.includes('writer')) parts.push('Writer');
+	return parts.join(' · ');
+}

@@ -53,6 +53,25 @@ export function createShare(
 	return token;
 }
 
+/** Can a share link be made for this video at all? A link serves THIS server's own file to an
+ *  account-less viewer (/s/[token] → /media, /hls). A FEDERATED video's file lives on the peer, which
+ *  agreed to share it with this server's accounts, not with the public: no link. Unknown id → false.
+ *  One answer for the web dialog, both create routes and the descriptor's `canShare`. */
+export function shareable(videoId: string): boolean {
+	const row = db().prepare('SELECT peer_id FROM videos WHERE id = ?').get(videoId) as
+		| { peer_id: string | null }
+		| undefined;
+	return !!row && row.peer_id == null;
+}
+
+/** Where a link stands (contract §Shares): `expired` past its date, `spent` once every allowed view
+ *  was counted (a NEW viewer is refused; one already counted keeps watching), else `live`. */
+export function shareState(s: Pick<ShareRow, 'expires_at' | 'max_uses' | 'used_count'>, now = Date.now()): 'live' | 'expired' | 'spent' {
+	if (s.expires_at != null && s.expires_at <= now) return 'expired';
+	if (s.max_uses != null && s.used_count >= s.max_uses) return 'spent';
+	return 'live';
+}
+
 export function getShare(token: string): ShareRow | null {
 	if (!SAFE_TOKEN.test(token)) return null;
 	// JOIN the creator and treat the share as gone while that account is DEACTIVATED — suspending a user
@@ -111,13 +130,15 @@ export function revokeShare(token: string, userId: number): boolean {
 
 export interface ShareListRow extends ShareRow {
 	video_title: string | null;
+	/** The video's card art path, or null (no art, or the video left the library). */
+	thumb_path: string | null;
 }
 /** The caller's shares, newest first, with the video title (joined via the ATTACHed state db). */
 export function listSharesByUser(userId: number): ShareListRow[] {
 	return db()
 		.prepare(
 			`SELECT s.token, s.video_id, s.created_by, s.created_at, s.expires_at, s.max_uses,
-			        s.used_count, v.title AS video_title
+			        s.used_count, v.title AS video_title, v.thumb_path AS thumb_path
 			   FROM state.shares s
 			   LEFT JOIN videos v ON v.id = s.video_id
 			  WHERE s.created_by = ?

@@ -47,6 +47,8 @@ export const GET: RequestHandler = ({ locals }) => {
 		// server features append a name here; nothing is ever removed once shipped.
 		serverVersion: SERVER_VERSION,
 		serverBuild: BUILD_SHA, // short commit of the running build; null on a dev run
-		capabilities: ['libraries', 'series', 'movies', 'sessions', 'prefs', 'shares', 'federation', ...(hlsEnabled() ? ['hls'] : [])]
+		// `sharelinks` (added 2026-12-22) = the /api/v1/shares endpoints exist: a native client can create, list
+		// and revoke share links. (`shares`, older, only ever meant the server has the web feature.)
+		capabilities: ['libraries', 'series', 'movies', 'sessions', 'prefs', 'shares', 'federation', 'sharelinks', 'credits', ...(hlsEnabled() ? ['hls'] : [])]
 	});
 };

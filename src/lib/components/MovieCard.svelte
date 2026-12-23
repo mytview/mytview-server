@@ -5,7 +5,8 @@
 	// The poster-wall cell for a movies library (2:3, ⇔ every movie UI's convention) — the poster
 	// sibling of VideoCard's 16:9 thumb cell. Title + year below; same watched overlay/progress/toggle
 	// affordances as VideoCard so watch state reads identically across grid shapes.
-	let { video }: { video: VideoSummary } = $props();
+	// `note`: one more line under the year (the person page says what they did on the film).
+	let { video, note = '' }: { video: VideoSummary; note?: string } = $props();
 
 	let imgError = $state(false);
 
@@ -81,6 +82,9 @@
 		<div class="line-clamp-1 text-[13px] leading-snug font-medium">{video.title}</div>
 		{#if video.year}
 			<div class="mt-0.5 font-mono text-[11px] text-muted">{video.year}</div>
+		{/if}
+		{#if note}
+			<div class="mt-0.5 line-clamp-1 text-[12px] text-muted">{note}</div>
 		{/if}
 	</div>
 </a>

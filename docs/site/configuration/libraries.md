@@ -45,8 +45,8 @@ buttons are never shown. The row is a web feature only; the apps do not show it.
 
 For TV shows in the Kodi/Emby layout: each immediate subfolder is a show, and every media file under
 it, at any depth, is an episode, so season folders are welcome but not required. An optional
-`tvshow.nfo` supplies the show title and genres (genres attach to the show and become the genre chips
-on the grid). Each episode reads its own `.nfo` for title, season, episode, air date, plot, the tvdb
+`tvshow.nfo` supplies the show title, plot, genres (they attach to the show and become the genre chips
+on the grid) and the [cast and crew](#cast-and-crew). Each episode reads its own `.nfo` for title, season, episode, air date, plot, the tvdb
 id and the stream details (resolution, codec, duration). Without an `.nfo`, season and episode come
 from `SxxExx` in the filename and the title from what follows it, with quality tags stripped.
 
@@ -64,7 +64,7 @@ would get in a channels library. Watch state survives moving such a folder betwe
 One poster wall per library. Each immediate subfolder is a movie (loose files in the root count too).
 The main feature is the largest media file in the folder; files ending in `-trailer` or `-sample` are
 skipped, and subfolders are ignored. Metadata comes from `movie.nfo` (or `Name.nfo`): title, year,
-premiere date, plot, genres, runtime, collection, the top five cast members, directors, tmdb/imdb ids
+premiere date, plot, genres, runtime, collection, the [cast and crew](#cast-and-crew), tmdb/imdb ids
 and stream details. Without an `.nfo`, the title and year are parsed from `Name (Year)` or
 scene-style `Name.2012.…` names.
 
@@ -73,6 +73,44 @@ fills the 16:9 slot and the 2:3 poster is used on the wall and the detail page. 
 so genre browsing works everywhere; cast and collection feed the related list. Two folders with the
 same tmdb or imdb id collide, and the last one scanned wins. "Recently added" uses the date the file
 was first seen, not its modification time.
+
+## Cast and crew
+
+A movie's page and a show's page list who is in it: a row of the cast with the part each one plays,
+then director, writers, studio, certification and rating. An episode's page shows its show's cast.
+All of it is read from the `.nfo` files in your library (`<actor>`, `<director>`, `<credits>`,
+`<studio>`, `<mpaa>`, `<ratings>`, and a show's `<status>`), in the order the file gives, up to twenty
+cast members. Nothing is searched for online, so a title whose `.nfo` names nobody shows no cast.
+Videos in a channels library have no credits.
+
+Every name is a link. It opens that person's page: the movies and shows on your server they are
+credited on, newest movies first, with the part they played under each title. People are matched by
+name, so two people who share a name share a page. On the web a long cast shows as one row with a
+"Show all" control; in the apps the row scrolls sideways.
+
+After upgrading to a version with this feature the next scan reads every movie `.nfo` once more to
+pick the credits up. That happens on its own and takes about as long as a first scan of the movies.
+
+### Cast photos
+
+An `.nfo` does not contain the photos. It names each one by its address on an image host (the same
+address the tool that wrote the file took it from). **Avatar menu → Server → Libraries → Cast photos**
+decides what happens with those addresses:
+
+- **On (the default):** the first time someone opens a title, the server fetches that title's cast
+  photos, keeps them in the image cache, and serves its own copies from then on. Browsers and apps
+  only ever talk to your server.
+- **Off:** the server fetches nothing, and each person is drawn as their initials.
+
+This is the one thing the server reaches out for without you connecting it to something. What the
+image host can see is your server's address and which photos it asked for, never who is watching. The
+server only fetches over https, only from the image hosts of the common metadata sources (the list
+is shown next to the switch), asks for a small size, and follows no redirects. A photo on any other
+host, or with no address at all, is drawn as initials. If a fetch fails the server tries again later
+on its own.
+
+Photos are kept under `IMAGE_CACHE_DIR` (in `cast/`). With `IMAGE_CACHE_DIR=off` they go to the
+system's temporary folder and are fetched again after a restart clears it.
 
 ## How scanning works
 

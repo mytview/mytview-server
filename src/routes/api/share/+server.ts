@@ -1,10 +1,11 @@
 import { error, json } from '@sveltejs/kit';
-import { createShare, SHARE_TTLS, type ShareTtl } from '$lib/server/share';
+import { createShare, shareable, SHARE_TTLS, type ShareTtl } from '$lib/server/share';
 import { canSeeVideo } from '$lib/server/visibility';
 import { externalOrigin } from '$lib/server/origin';
 import type { RequestHandler } from './$types';
 
-// Owner-only (behind the login guard). Creates a public share link for one video.
+// Any signed-in account, for a video it can see. Creates a public share link for one video.
+// (The web dialog's route; native clients use /api/v1/shares, same rules.)
 export const POST: RequestHandler = async (event) => {
 	const { request, locals } = event;
 	if (!locals.user) throw error(401);
@@ -17,6 +18,8 @@ export const POST: RequestHandler = async (event) => {
 	// The sharer must be able to see the video (owner always can) — no sharing a private channel
 	// you weren't granted; canSeeVideo also fails closed on an unknown id.
 	if (!videoId || !canSeeVideo(locals.user, videoId)) throw error(400, 'unknown video');
+	// A federated video's file is the peer's: there is nothing here for a public link to serve.
+	if (!shareable(videoId)) throw error(400, 'this video cannot be shared');
 
 	const ttl: ShareTtl = SHARE_TTLS.includes(body.ttl as ShareTtl) ? (body.ttl as ShareTtl) : '7d';
 	// only 1 / 5 / unlimited(null) are offered; anything else → unlimited

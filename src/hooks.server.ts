@@ -105,7 +105,12 @@ export const handle: Handle = async ({ event, resolve }) => {
 		// exemption until 2026-08-20, which sent a bare native fetch (iOS URLSession — no cookie,
 		// no header; the signature IS the credential) to the login page instead of the VTT.
 		const sub = pathname.match(/^\/subs\/([^/]+)\/\d+$/);
-		const m = pathname.match(/^\/(media|thumb|poster|fanart)\/([^/]+)$/) ?? (sub && ['', 'media', sub[1]]);
+		// Cast photos: /cast/<itemId>/<n>, one 'cast' signature per item (credits.ts).
+		const cast = pathname.match(/^\/cast\/([^/]+)\/\d+$/);
+		const m =
+			pathname.match(/^\/(media|thumb|poster|fanart)\/([^/]+)$/) ??
+			(sub && ['', 'media', sub[1]]) ??
+			(cast && ['', 'cast', cast[1]]);
 		if (m) {
 			let id: string | null = null;
 			try {
@@ -138,7 +143,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 
 	if (!event.locals.user && !authRoute && !shareOk && !signedOk) {
 		// APIs / media answer 401; page requests get bounced to the login screen.
-		if (pathname.startsWith('/api/') || /^\/(media|thumb|poster|fanart|hls|subs)\//.test(pathname)) {
+		if (pathname.startsWith('/api/') || /^\/(media|thumb|poster|fanart|hls|subs|cast)\//.test(pathname)) {
 			// The media 401 carries CORS too (below) so a federated hls.js reads a real 401, not an
 			// opaque CORS failure, when a signature expires.
 			const headers = /^\/(hls|media)\//.test(pathname)

@@ -17,9 +17,10 @@ the apps for iPhone, iPad, Apple TV, Android, Google TV and Samsung TV.
   `.info.json` files already next to your videos, so a scan is a walk through your folders and the
   first items appear in seconds. Devices play the original file, and the server transcodes live
   only when a device can't.
-- **Private.** The only account is on your own server. No telemetry, no licence check, no outbound
-  connections unless you switch on Plex sync or federation. Video goes straight from your server
-  to your screen.
+- **Private.** The only account is on your own server. No telemetry and no licence check. The one
+  thing the server fetches on its own is cast photos, from the addresses your `.nfo` files name, and
+  one switch turns that off. It talks to Plex or to another MytView server only if you connect one.
+  Video goes straight from your server to your screen.
 - **Read-only.** The library is mounted `:ro`, so nothing is renamed, moved or written next to your
   files. It runs beside Plex or Jellyfin on the same folders.
 

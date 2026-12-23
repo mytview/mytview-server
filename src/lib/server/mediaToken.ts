@@ -16,7 +16,9 @@ import type { ChannelSummary } from '$lib/types';
 
 // media/thumb are keyed by VIDEO id; poster/fanart by CHANNEL id. The kind is part of the MAC, so a
 // thumb URL can't be replayed as a media URL for the same id.
-export type MediaKind = 'media' | 'thumb' | 'poster' | 'fanart' | 'hls';
+// 'cast' is keyed by the id of the item whose credits list the person (a movie's VIDEO id or a
+// show's CHANNEL id); one signature covers every photo of that item's cast (/cast/<id>/<n>).
+export type MediaKind = 'media' | 'thumb' | 'poster' | 'fanart' | 'hls' | 'cast';
 
 // 12h: comfortably outlasts a viewing session (AVPlayer reuses the same URL for every range request
 // + seek), while keeping a copied/lost URL useless within a day. The expiry is WINDOW-ALIGNED (see

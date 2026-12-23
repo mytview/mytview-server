@@ -171,6 +171,14 @@ export const FED_ART_DIR = IMAGE_CACHE_DIR
 	? join(IMAGE_CACHE_DIR, 'fed')
 	: join(tmpdir(), 'mytview-fedart');
 
+// Disk cache for CAST PHOTOS (credits.ts): fetched once from the address a metadata file names,
+// then served same-origin. Same placement rule as the federated art above, and for the same
+// reason: there is no local original, so it has to live somewhere even with the image cache off.
+// WHETHER the server fetches at all is an owner setting (app_meta 'cast_images'), not env.
+export const CAST_ART_DIR = IMAGE_CACHE_DIR
+	? join(IMAGE_CACHE_DIR, 'cast')
+	: join(tmpdir(), 'mytview-castart');
+
 // Who may create accounts. Login is always allowed.
 //   'invite' (default): first account bootstraps the owner; after that a single-use
 //                       invite token is required. Works the same on LAN or WAN.

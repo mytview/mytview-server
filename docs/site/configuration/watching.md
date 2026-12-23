@@ -13,6 +13,12 @@ threshold. Watching a finished item again makes it in-progress from the new posi
 the threshold, watched again. The web player saves position every 15 seconds and when you leave; the
 apps follow the same rules.
 
+The duration that counts is the length of the file itself. A video's metadata states how long it was
+when it was published, and the file can be shorter (some creators cut parts out later). The server
+measures the file, so a video played to its end is watched even when its metadata says there should be
+another minute. A video that comes from another server through federation uses the length in its
+metadata.
+
 ## What is hidden, where
 
 | Page | Default | Reveal |

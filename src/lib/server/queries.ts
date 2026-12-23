@@ -1,8 +1,16 @@
 /** Read queries over the SQLite index. Shared by API endpoints and page loads. */
 import { db } from './db';
 import { visibilityClause, canSeeChannel, notHiddenClause } from './visibility';
+import { channelCredits, creditFor, parseStoredCredits, personKey } from './credits';
 import { parseSupportLinks } from './supportlinks';
-import type { ChannelSummary, ChannelDetail, VideoSummary, VideoDetail, SupportLink } from '$lib/types';
+import type {
+	ChannelSummary,
+	ChannelDetail,
+	VideoSummary,
+	VideoDetail,
+	SupportLink,
+	PersonTitles
+} from '$lib/types';
 
 type VideoRow = Omit<VideoSummary, 'watched'> & { watched: number; position: number };
 const toSummary = (r: VideoRow): VideoSummary => ({ ...r, watched: !!r.watched });
@@ -20,7 +28,9 @@ export const asMovieSort = (s: string | null): MovieSort =>
 export function listChannels(
 	user: { id: number } | null,
 	libraryId: number | null = null,
-	sort: ChannelSort = 'name'
+	sort: ChannelSort = 'name',
+	/** Only these channels (the person page's shows). Still filtered by visibility. */
+	onlyIds: string[] | null = null
 ): ChannelSummary[] {
 	// libraryId is an integer we've already validated at the route; inline it (it's not user text).
 	const libClause = libraryId != null ? ` AND library_id = ${Math.trunc(libraryId)}` : '';
@@ -49,9 +59,13 @@ export function listChannels(
 			        ${unwatched} AS unwatched,
 			        (SELECT v.id FROM videos v WHERE v.channel_id = channels.id AND v.thumb_path IS NOT NULL
 			           ORDER BY v.timestamp DESC NULLS LAST, v.upload_date DESC LIMIT 1) AS fallback_thumb_id
-			 FROM channels WHERE ${visibilityClause(user, 'id')}${libClause} ORDER BY ${orderBy}`
+			 FROM channels WHERE ${visibilityClause(user, 'id')}${libClause}
+			   AND (@ids IS NULL OR id IN (SELECT value FROM json_each(@ids)))
+			 ORDER BY ${orderBy}`
 		)
-		.all() as (Omit<ChannelSummary, 'genres'> & { genres: string | null })[];
+		.all({ ids: onlyIds ? JSON.stringify(onlyIds) : null }) as (Omit<ChannelSummary, 'genres'> & {
+		genres: string | null;
+	})[];
 	// genres is stored as a JSON array string (series tvshow.nfo / the movies channel's aggregate) —
 	// parse for clients so the shows grid + movies wall can filter client-side.
 	return rows.map((r) => ({ ...r, genres: parseGenres(r.genres) }));
@@ -162,11 +176,17 @@ export function getChannel(
 	sort: MovieSort = 'title'
 ): ChannelDetail | null {
 	const row = db().prepare('SELECT * FROM channels WHERE id = ?').get(id) as
-		| (Omit<ChannelSummary, 'genres'> & { genres: string | null; support_links: string | null })
+		| (Omit<ChannelSummary, 'genres' | 'credits'> & {
+				genres: string | null;
+				support_links: string | null;
+				credits: string | null;
+		  })
 		| undefined;
 	if (!row) return null;
-	// The raw JSON column must not ride along into the API response — it's parsed into `supportLinks`.
-	const { support_links, ...raw } = row;
+	// The raw JSON columns must not ride along into the API response: `support_links` is parsed into
+	// `supportLinks`, and `credits` holds the photo addresses as the metadata file wrote them, which
+	// never leave the server (credits.ts publishes its own signed ones).
+	const { support_links, credits: rawCredits, ...raw } = row;
 	if (!canSeeChannel({ id: userId }, id)) return null; // private + not granted → treat as absent
 	const fallback = db()
 		.prepare(
@@ -178,6 +198,8 @@ export function getChannel(
 		...raw,
 		genres: parseGenres(raw.genres),
 		supportLinks: parseSupportLinks(support_links),
+		// Shows only. A movies channel has no cast of its own (each film carries its own).
+		credits: raw.kind === 'series' ? channelCredits(id, rawCredits) : null,
 		fallback_thumb_id: fallback?.id ?? null
 	};
 	// Movies sort user-chosen (title/year/added — the poster-wall knobs); channels/series keep the one
@@ -298,6 +320,77 @@ export function listVideos({
 			offset
 		}) as VideoRow[];
 	return rows.map(toSummary);
+}
+
+/**
+ * Everything one person is credited on, of what this user may see: the person page and
+ * `/api/v1/people/[name]` (contract §Credits "People"). Movies newest first (a filmography's
+ * order), shows by name; watched titles INCLUDED, because this is a lookup, not a feed. An episode
+ * is never listed: a show's cast is credited on the show.
+ *
+ * No index of people is kept. The credits are JSON on the title's own row, so a first pass finds
+ * the rows whose JSON contains the quoted name at all (12 ms over 2,300 movies on the owner's
+ * library), and `creditFor` then says what the person did there, which also drops a row where the
+ * name only turned up as somebody's part. SQLite's `lower()` folds ASCII only, applied to BOTH
+ * sides here; `creditFor` compares the full name properly.
+ */
+export function personTitles(user: { id: number }, name: string): PersonTitles | null {
+	const key = personKey(name);
+	if (!key) return null;
+	const needle = JSON.stringify(name.trim()); // as a stored name looks, quotes and escapes included
+	const movieRows = db()
+		.prepare(
+			`SELECT v.id, v.title, v.channel_id, c.name AS channel_name, v.season_number, v.episode_number, v.year,
+			        v.poster_path, v.upload_date, v.timestamp, v.duration, v.view_count, v.thumb_path, v.credits,
+			        COALESCE(w.watched, 0) AS watched, COALESCE(w.position, 0) AS position
+			 FROM videos v
+			 JOIN channels c ON c.id = v.channel_id
+			 LEFT JOIN state.watch_state w ON w.video_id = v.id AND w.user_id = @uid
+			 WHERE v.credits IS NOT NULL AND instr(lower(v.credits), lower(@needle)) > 0
+			   AND ${visibilityClause(user, 'v.channel_id')}
+			 ORDER BY v.year DESC NULLS LAST, v.title COLLATE NOCASE`
+		)
+		.all({ uid: user.id, needle }) as (VideoRow & { credits: string })[];
+	const showRows = db()
+		.prepare(
+			`SELECT id, credits FROM channels
+			 WHERE kind = 'series' AND credits IS NOT NULL AND instr(lower(credits), lower(@needle)) > 0
+			   AND ${visibilityClause(user, 'id')}`
+		)
+		.all({ needle }) as { id: string; credits: string }[];
+
+	let spelled: string | null = null;
+	let imageUrl: string | null = null;
+	const note = (hit: NonNullable<ReturnType<typeof creditFor>>) => {
+		spelled ??= hit.spelled;
+		imageUrl ??= hit.imageUrl;
+	};
+
+	const movies: PersonTitles['movies'] = [];
+	for (const row of movieRows) {
+		const { credits, ...rest } = row;
+		const stored = parseStoredCredits(credits);
+		const hit = stored && creditFor(row.id, stored, key);
+		if (!hit) continue;
+		note(hit);
+		movies.push({ ...toSummary(rest as VideoRow), credit: hit.credit });
+	}
+	const showCredit = new Map<string, PersonTitles['shows'][number]['credit']>();
+	for (const row of showRows) {
+		const stored = parseStoredCredits(row.credits);
+		const hit = stored && creditFor(row.id, stored, key);
+		if (!hit) continue;
+		note(hit);
+		showCredit.set(row.id, hit.credit);
+	}
+	const shows = showCredit.size
+		? listChannels(user, null, 'name', [...showCredit.keys()]).map((c) => ({
+				...c,
+				credit: showCredit.get(c.id)!
+			}))
+		: [];
+	if (!movies.length && !shows.length) return null;
+	return { name: spelled ?? name.trim(), imageUrl, movies, shows };
 }
 
 // True when a video plays on restrictive native clients (tvOS AVPlayer, Tizen AVPlay, ExoPlayer)
@@ -567,6 +660,9 @@ export function getVideo(id: string): VideoDetail | null {
 		(t): t is string => typeof t === 'string' && !/^(person|set):/.test(t)
 	) as never;
 	v.chapters = v.chapters ? JSON.parse(v.chapters) : [];
+	// The stored cast and crew carry photo addresses that never leave the server; the detail routes
+	// publish `credits` through credits.ts `videoCredits` instead.
+	delete v.credits;
 	return v as unknown as VideoDetail;
 }
 

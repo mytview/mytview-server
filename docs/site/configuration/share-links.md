@@ -17,3 +17,11 @@ device needs it, and the video's subtitles. Links posted into chat apps get a pr
 **Avatar menu → Public links** lists your links with their expiry and views and lets you revoke them;
 expired ones are cleaned up automatically. Links created by a deactivated account stop working until
 it is reactivated.
+
+On iPhone and iPad the share button on a video's page makes the same links, with the same options, and
+hands the link to the system share sheet. **Settings → Share links** lists yours and revokes them. This
+needs a current server and app; with an older server the app opens the web page instead.
+
+A video that reaches you from another server through [federation](/docs/configuration/federation/)
+cannot be shared with a link: the file belongs to the other household, which agreed to share it with
+your accounts, not with the public. The Share button does not appear on those videos.

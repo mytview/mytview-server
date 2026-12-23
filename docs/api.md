@@ -178,8 +178,11 @@ this reaches the viewer: a batch "just queues" (§Offline). Pools are deliberate
 (3 encoders on CPU / 6 with hwaccel; 4 copies): a copy runs at full disk speed and eight of them on a
 NAS-over-NFS host starved thumbnails and the API (field 2026-09-22).
 **`capabilities`** (added 0.4.0) is the version-negotiation surface: an additive-only string list,
-currently `libraries | series | movies | sessions | prefs | shares | federation` (+ `hls` when live
-transcode is enabled; `federation` added 0.4.2, see §Federation).
+currently `libraries | series | movies | sessions | prefs | shares | federation | sharelinks | credits`
+(+ `hls` when live transcode is enabled; `federation` added 0.4.2, see §Federation; `sharelinks` added
+2026-12-22 = the `/api/v1/shares` endpoints exist, see §Share links. The older `shares` only says the
+server has share links at all, which a client can reach through the web punch-out; `credits` added
+2026-12-23 = cast and crew plus the people lookup, see §Credits).
 Feature-gate on membership (absent field = pre-0.4.0 server: assume all of the above except judge `hls`
 by `playback.hlsUrl != null`); never probe endpoints and guess from 404s. `serverVersion` is for
 diagnostics display, not gating.
@@ -214,6 +217,16 @@ chapters: [{ start_time, end_time, title }], webpage_url`, and the server-owned:
 - `watch: { position, watched }`: this user's state
 - `watchedAt`: seconds at which to auto-mark-watched (null = only at end-of-item)
 - `resumePosition`: seconds to seek to on open (null = start from the beginning; already gated server-side)
+- **`duration` here is the FILE's length** (2026-12-22), in whole seconds, where the list responses carry
+  the catalog's. A sidecar states the length of what was published, and the file on disk can be shorter
+  (parts cut out afterwards: a video catalogued at 5:19 whose file runs 4:31). The server measures the
+  file once (memoised, never stored) and derives `watchedAt` and `resumePosition` from that, so the
+  watched threshold can always be reached. A federated video, or a file that cannot be measured, keeps
+  the catalog value. Clients change nothing: read the three fields as before.
+- `canShare` (added 2026-12-22): may a public link be made for this video (§Share links)? False for a
+  federated video. Absent on an older server = no native sharing.
+- `credits` (added 2026-12-23): cast and crew, or null (§Credits). Present on movies and on series
+  episodes (an episode carries its show's cast); null on creator videos and on federated videos.
 
 ### `GET /api/v1/channels?library=&watched=`
 `{ items: [Channel], watchedHidden }`. **Channel:** `{ id, name, kind, library_id, yt_channel_id, url, follower_count,
@@ -310,8 +323,103 @@ library). The rules every client mirrors:
   objects. Filter the shows GRID client-side; genres are deliberately NOT exploded onto episodes
   (that would flood /tag pages with every episode of every drama). Channel videos fold the sidecar's
   `categories` into their tags instead (browsable via /tag).
+- **A show's page (added 2026-12-23):** on `channels/[id]` a series channel carries **`credits`**
+  (§Credits; null on flat channels and on the movies channel) and its **`description`** is the show's
+  plot from `tvshow.nfo`. Before this date only creator channels had a description.
 - Everything else (watch state, resume, playback descriptor, HLS fail-open, visibility) is identical:
   a movie is a video row.
+
+## §Credits: cast and crew (added 2026-12-23)
+Who is in a movie or a show, read by the server from the library's own metadata files (a movie's
+`.nfo`, a show's `tvshow.nfo`). Nothing is looked up online to build the list. Capability
+**`credits`**: the server sends the `credits` field and answers the people lookup below (the two always
+ship together). The field itself needs no gate: `null` or absent means "draw nothing".
+
+```jsonc
+"credits": {
+  "cast": [{ "name": "Tina Fey", "role": "Liz Lemon", "imageUrl": "/cast/<id>/0?k=…" }],
+  "directors": ["…"], "writers": ["…"], "studios": ["…"],
+  "certification": "TV-14",                                  // as the file states it, or null
+  "rating": { "value": 8.3, "max": 10, "source": "IMDb", "votes": 19156 },   // or null
+  "status": "Ended"                                          // shows only, or null
+}
+```
+
+**Where it appears.** `GET /api/v1/videos/[id]` → `credits`; `GET /api/v1/channels/[id]` →
+`channel.credits` (series only). Never on list items.
+
+**SERVER DECISIONS (render, never recompute):**
+- **Who and in what order.** `cast` is in billing order and capped at 20; the three name lists are in
+  file order (`studios` at most 3). Render every entry in the order given.
+- **An episode carries its SHOW's cast**, plus the show's `certification` and `studios`. It does not
+  carry the show's `rating` or `status`: under an episode's title a score would read as that
+  episode's. A creator video has no credits. A federated title has none either (not mirrored yet).
+- **`role`** is the part played, null when the file gives none.
+- **`rating.max`** is 10 or 100. `rating.source` is a display name the server has already chosen
+  ("IMDb", "TMDB", "Rotten Tomatoes"), or null when the file does not say whose score it is.
+- **`credits` is null when the file names nobody and states none of the facts.** An object always has
+  all seven keys; the lists may be empty.
+
+**Cast photos: `imageUrl`.** A signed relative path on THIS server (`/cast/<id>/<n>?k=…`, same signing
+as the other image paths, resolve it against the base URL). The address a metadata file gives for a
+photo is never sent to a client. The server fetches a photo the first time it is asked for, keeps it,
+and serves its own copy; a client only ever talks to the server it is signed in to. `imageUrl` is
+**null** when the file names no photo, when the photo is on a host the server does not fetch from, or
+when the owner has turned cast photos off (`/admin/libraries`, on by default). The path can also answer
+`404` (the image host was unreachable). **In both cases draw the person's initials**: the first letter
+of the first word of the name plus the first letter of the last word, upper case ("Tina Fey" → "TF",
+a single-word name → one letter). No retry is needed; the server asks the image host again later on
+its own.
+
+**PRESENTATION (pinned so the clients agree):**
+- **Cast** is a row of round portraits that scrolls sideways, name under the portrait, then `role` in
+  the secondary colour. Heading: "Cast".
+- **Facts** are labelled lines in this order, each only when present: `Director` / `Directors`,
+  `Writer` / `Writers`, `Studio` / `Studios` (singular for one name, names joined with ", "), `Rated`
+  (`certification`), `Rating`, `Status`.
+- **The rating line:** `"<source> <value>"` when there is a source ("IMDb 8.3"); a score out of 100
+  is a whole percentage ("Rotten Tomatoes 83%"); with no source, `"<value>/<max>"` ("8.3/10") or the
+  bare percentage. `value` is shown with one decimal at most and no trailing ".0". `votes` is not
+  displayed.
+- **A movie's `certification`** also joins its facts line next to year and runtime ("2018 · 1:41:57 · R").
+- **Where on the page** is each client's own. The video page shows cast and facts under the
+  description. A show's page keeps the episodes close to the top: web lists the facts under the cast;
+  iOS shows three lines of plot and the cast, and opens the full plot and the facts with "More".
+- **How a long cast is shown follows the input device** (owner 2026-12-23). With touch or a remote the
+  row scrolls sideways. On the web, where a sideways row means dragging a scrollbar, the cast is ONE
+  row of as many people as fit, then a "Show all N" control that opens the rest as further rows.
+
+### People: `GET /api/v1/people/[name]` (added 2026-12-23, capability `credits`)
+Everything on the server one person is credited on, of what this user may see. Every name a client
+draws from `credits` (cast, directors, writers) can open it.
+
+```jsonc
+{
+  "name": "Tina Fey",                      // as the library spells it
+  "imageUrl": "/cast/<id>/<n>?k=…",        // a photo of theirs on this server, or null
+  "movies": [ { /* a movies-wall item: VideoSummary + thumb + poster */ "credit": { "role": "Kim Barker", "jobs": ["cast"] } } ],
+  "shows":  [ { /* a Channel, as in the shows grid */                  "credit": { "role": "Liz Lemon",  "jobs": ["cast"] } } ]
+}
+```
+
+**SERVER DECISIONS:**
+- **A person is their NAME**, compared without regard to case or outer spaces. A metadata file gives
+  nothing steadier, so two people with the same name share a page. Send the name exactly as `credits`
+  gave it, percent-encoded as one path segment.
+- **Order:** `movies` newest first (year, then title), `shows` by name. Render as given.
+- **Watched titles are included.** This is a lookup, not a feed; draw the usual watched mark.
+- **An episode is never listed.** A show's cast is credited on the show.
+- **`credit.jobs`** holds `cast`, `director`, `writer`, each at most once, in that order. `credit.role`
+  is the part played when they are in the cast and the file names it.
+- **Visibility is access control here too:** only titles this user may see are searched, and the photo
+  comes only from those. `404` when nothing is found, which is also the answer for a name that exists
+  only on titles this user may not see.
+
+**PRESENTATION:** a header with the photo (or initials) and the name, then "Movies" and "Shows" as the
+client's own poster grids. Under each title one line built from `credit`: the part, then "Director",
+then "Writer", joined with " · " ("Liz Lemon · Writer", "Director"); no line when the person is in
+the cast with no part named.
+
 
 ## §Federation (added 0.4.2, capability `federation`)
 
@@ -361,6 +469,30 @@ visibility-filtered by the reads above; this just hides an empty/all-private lib
 **Order is owner-defined** (↑↓ on /admin/libraries, `sort_order`; added 0.4.1, previously name-sorted):
 clients MUST render tabs/pickers in **response order**, never re-sort. Web tabs, the TV promoted tabs,
 and every picker all read this same order.
+**Label (presentation rule, pinned 2026-12-23):** show `name` with the first letter of each word raised
+and every other letter exactly as the owner typed it (the web's `text-transform: capitalize`): a lower-case
+"kids shows" reads "Kids Shows", and "YouTube" stays "YouTube". Never lower-case the rest of a word. Swift's
+`String.capitalized` does, and the Apple apps showed "Youtube" until the Kit's `libraryTitle()` replaced it
+(iOS + tvOS). Android raises only the first character of the whole name ("Kids shows"): a small alignment
+still to do.
+**Last-open library (presentation rule, 2026-12-23):** a client whose library picker is a MENU (one tap
+to open it, one to choose) reopens the library the viewer last had open **on that device**, across
+launches, so going to the library never asks for the choice twice. Device-local state, deliberately not a
+server pref: which library a phone reopens says nothing about what a TV should open. Scope it to the
+server and the account (library ids are small integers that another server reuses for something else),
+and fall back to the first library in response order when the remembered id is gone. Write it when the
+viewer PICKS a library, never on a fallback. Clients that show every library at once (the web's tabs, the
+TV top bars, a tablet's promoted tabs, a chip row) have nothing to remember. iOS: `Session.lastLibrary`
+in the Kit, read by the phone's Library tab and by a tablet folding its tabs back into one.
+
+**The navigation's shape should not switch on the library COUNT (decided by the owner for the iPad,
+2026-12-23; guidance for the other clients):** where the platform offers a control that scales, every
+library stays where it is however many there are. A rule like "up to five libraries are tabs, a sixth
+folds them all into one Library tab" makes two accounts on the same server meet two different layouts (and
+a parent who picks up a child's tablet a third). iOS 18 and later follows it on tablets: one tab per
+library in the system's sidebar-adaptable tab bar, whose sidebar lists what the top bar cannot fit. The TV
+top bars, Android's bottom bar (cap 5, then one Library tab with a selector) and iOS 17 tablets still
+have a cap: nobody has decided those again.
 
 ### `GET /api/v1/related/[id]`
 `{ items: [VideoSummary] }`: up to 12 neighbours ranked by shared tags, unwatched, visibility-filtered.
@@ -391,6 +523,27 @@ position writes across the watched threshold, in both directions:
   implicitly.
 
 No client change required or wanted: do NOT re-implement this locally.
+
+**The threshold is judged against the file's real length (2026-12-22).** The rule above used the
+catalog's duration, and for a file shorter than its catalog entry that put the threshold past the last
+frame: a viewer played the video to its end, the client marked it watched, and the position the client
+reported as it left (the real end, "85% of the published length") took the flag straight back off.
+Seen in the field on short creator videos that "linger at 80 to 90%", mostly on the TV, whose player
+always reports a position on exit. The server now measures the file (the same value
+`GET /api/v1/videos/[id]` returns as `duration`) and uses it here too, so every shipped client is
+corrected without an update. Federated videos keep the catalog length (the file is the peer's to
+measure): the client rule below covers them.
+
+**Writes for one video apply in arrival order.** The server may measure the file before it applies a
+position write; one viewer's writes for one video are queued behind each other, so "position, then
+watched" can never land the other way round.
+
+**Client rule: the end is final.** When an item plays to its end the client sends ONE explicit
+`{watched:true}` and from then on writes NO bare `{position}` for that item, not on pause, teardown or
+exit, unless the viewer goes back (more than 3 s before the end) and plays again. A position is only
+worth reporting while there is something left to resume. Apple follows this since 2026-12-22; Android
+and Tizen still report a position on exit and rely on the server rule above (backport tracked in the
+matrix).
 
 ## Write endpoints
 
@@ -431,6 +584,36 @@ All scoped to the caller's own `user_id`: you can only ever see/kill your **own*
 > device makes that device's next authenticated call return `401`, which drops it to login (see the 401
 > contract in Conventions).
 
+### §Share links (added 2026-12-22, capability `sharelinks`)
+A share link is a public address (`/s/<token>`) that plays ONE video for someone without an account, with
+an expiry and an optional view limit: the same links the web's Share dialog makes, under the same rules.
+Any signed-in account may share a video it can see. A link is its creator's: the list returns only the
+caller's links and only the caller can revoke one. Gate the native UI on the `sharelinks` capability
+(absent = open the web `/shares` page through the punch-out instead), and the per-video control on
+`canShare` from `GET /api/v1/videos/[id]`.
+
+- `POST /api/v1/shares` body `{ videoId, ttl?, maxUses? }` → `201` + **ShareLink**.
+  `ttl` is one of `1h | 24h | 7d | 30d | never` (default `7d`); `maxUses` is `1`, `5` or `null`
+  (unlimited, the default). **Strict: a value that is present but not one of these is a `400`**, never a
+  silent default, so a mangled body cannot mint a link that never expires. `404` for a video the caller
+  cannot see (or an unknown id: the same answer, so ids cannot be probed); `400` for a video that cannot
+  be shared (a federated one: the link would serve the peer's file to the public).
+- `GET /api/v1/shares` → `{ items: [ShareLink] }`, the caller's links, newest first, dead ones included.
+- `DELETE /api/v1/shares/[token]` → `{ ok: true }`; `404` when the token is unknown or someone else's.
+
+**ShareLink:** `{ token, url, videoId, videoTitle, thumb, createdAt, expiresAt, maxUses, usedCount, state }`.
+`url` is ABSOLUTE and ready to hand to someone else (built on the server's external address, see
+`origin.ts`): pass it to the platform share sheet as is, never rebuild it from the base URL.
+`createdAt`/`expiresAt` are epoch milliseconds (`expiresAt: null` = never); `maxUses: null` = unlimited.
+`videoTitle` is null once the video has left the library. `thumb` is a signed image path, null when
+there is no art or the caller can no longer see the video (a link outlives a later visibility change
+by design, its artwork does not). **`state`** is the server's verdict, so no client compares dates:
+`live`, `expired` (past its date) or `spent` (every allowed view counted: a new viewer is refused,
+one already counted keeps watching). Treat an unknown value as `live`.
+
+A share token grants the public viewer and that one video's media, nothing else: it is not a session
+and does not open `/api/v1`.
+
 ---
 
 ## The `playback` descriptor: **fail-open** (attempt off THIS, never off codec fields)
@@ -444,7 +627,8 @@ All scoped to the caller's own `user_id`: you can only ever see/kill your **own*
   "mimeType": "video/mp4",
   "poster":   "/thumb/ID?k=…&exp=…",
   "canTranscode": false,                       // LEGACY: always false since 2026-07-08 (no on-demand whole-file bakes)
-  "preferHls": false                           // SERVER DECISION (2026-09-18): true → START on hlsUrl, skip attempting url (see below); absent on old servers = false
+  "preferHls": false,                          // SERVER DECISION (2026-09-18): true → START on hlsUrl, skip attempting url (see below); absent on old servers = false
+  "hlsCopyRev": 2                              // revision of the stream-copy segmenter (2026-12-22); null when HLS is off, absent on old servers = 1. For offline copies only: see §Offline
 }
 ```
 
@@ -604,7 +788,9 @@ client; container/codec knowledge → server hint), never a per-library or per-k
   still-watching can never fire.
 - **Sessions UI (optional but recommended):** a Settings "devices" screen backed by `GET/DELETE
   /api/v1/auth/sessions` so the user can name-check and revoke lost devices.
-- **Search:** debounce ~280 ms; query `?q=`.
+- **Search:** debounce ~280 ms; query `?q=`. Where the field lives is each platform's convention, not
+  a shared rule: a tab on the TV clients and on iOS 18 and later (the system's search-role tab), inline at
+  the top of Recent on the web, on Android phones and on iOS 17.
 - **Dates:** pin the locale to **en-US**; don't inherit the device's. The UI is English-only, so a
   device-locale date makes the same video read "Jul 16, 2026" on one client and "16 jul 2026" on another
   (and a non-Gregorian region setting reformats it entirely). Native/TV clients render the medium form
@@ -731,10 +917,10 @@ global setting) is accepted and mitigated by the active-state affordance below.
   seconds on entry, within-a-minute while idle.
 - **Movies-channel mapping:** the wall's state keys on the LIBRARY id (the `movies:<libId>`
   channel's library), so one entry covers the library however it's reached.
-- **A persisted genre filter must be VISIBLE.** Any control surface (the compact row today, the TV
-  side panel when it lands) marks genre/sort with an active state when they differ from the
-  defaults, so a library can never look mysteriously small with the reason hidden. This is the
-  affordance that makes persistence safe.
+- **A persisted genre filter must be VISIBLE.** Any control surface (the compact row, the TV side
+  panel, the iOS bar menu with its caption line) marks genre/sort with an active state when they
+  differ from the defaults, so a library can never look mysteriously small with the reason hidden.
+  This is the affordance that makes persistence safe.
 - Old servers: `browse` absent → clients behave as before (session-local state), no gating needed.
 
 **Presentation follows the input model, and ONLY the presentation.** Pointer clients (web, iOS,
@@ -743,6 +929,17 @@ modal list and a `Sort:` button that cycles in place (a chip shelf was rejected 
 genres bleed off the screen edge). What must not vary: which controls exist, what they're called,
 the count-left / genre-then-sort-right order of the compact row (a wrapped-chip genre presentation
 sits directly beneath that row, as on the web), and what the count means.
+
+**iOS presentation (iPhone + iPad, 2026-12-23, from a measured UX review):** the three controls are
+ONE navigation-bar menu, a single 44 pt bar button ("Sort and filter"). Inside it, top to bottom:
+Genre (a submenu, `All` first), Sort (the pinned labels, the current one checked), then
+`Show watched` / `Hide watched`. That is the pinned order, and each control is still omitted when it
+has nothing to offer. The count keeps its place at the left above the grid and is followed by what
+is applied, in words: `116 channels · by name`, `54 shows · Comedy · by recently updated`, plus
+`· including watched` while the reveal is on. Active state (§Browse persistence): whatever differs
+from the default is amber in that line, and the bar glyph turns amber with it. Why: as a row the
+controls were caption-size text about 14 pt tall, a third of a comfortable touch target, and the row
+cost a line above every grid. Web and Android mobile keep the compact row.
 
 ## Subtitles (added 2026-08-17)
 
@@ -896,3 +1093,18 @@ backoff and a retry cap. `playback.hlsCopy` (server
   at that device's next evaluation; no new endpoint carries this.
 - Signed URLs expire (12 h): a transfer that outlives its URL re-fetches the descriptor and resumes by
   byte range.
+- **`playback.hlsCopyRev`: stream copies made by an older segmenter are fetched again (2026-12-22).**
+  Until revision 2 the copy playlist could list fewer segments than the remux produced (the cut points
+  were predicted one way and made another), and for such a file the last 20 to 40% was never served: a
+  kept film downloaded "complete", then stopped at about 70% with no error anywhere. The server fix is
+  revision 2. A client stamps every stream-copy download with the `hlsCopyRev` it was made under (absent
+  = 1) and, at its reconcile pass, fetches again any ready copy whose stamp is lower than the server's
+  current value: unwatched items only, on the usual network rules, keeping the item's place in the list.
+  A PARTIAL download made under another revision or copy mode is discarded before it resumes (old and
+  new segments must never be stitched together). Original-file downloads and encodes are unaffected.
+- **A copy that runs out is not the end of the video.** A local copy's playback that ends more than
+  `max(5 s, 2% of the duration)` short of the item's own stated duration must NOT mark the video watched
+  or advance to the next one. The client keeps the position, takes over from the stream at that
+  position when the server is reachable (otherwise says the download is incomplete), records the copy as
+  incomplete and fetches it again at the next reconcile. One guard against a loop: a copy that REPLACED
+  one which ran out at the same place (within 5 s) is taken as the file's real end.

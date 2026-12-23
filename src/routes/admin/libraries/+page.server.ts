@@ -13,13 +13,15 @@ import {
 import { runScan } from '$lib/server/indexer';
 import { listLibraryMaps, getLink } from '$lib/server/federation';
 import { purgeLinkRows } from '$lib/server/fedsync';
+import { castImagesEnabled, setCastImages, CAST_IMAGE_HOSTS } from '$lib/server/credits';
 import type { Actions, PageServerLoad } from './$types';
 
 export const load: PageServerLoad = ({ locals }) => {
 	// Owner-only. 404 (not 403) so the admin area isn't even discoverable to other accounts.
 	if (!isOwner(locals.user)) throw error(404);
 	const libraries = listLibraries().map((l) => ({ ...l, exists: libraryFolderExists(l.path) }));
-	return { libraries };
+	// Cast photos (credits.ts): the one thing this server fetches from outside for a library.
+	return { libraries, castImages: castImagesEnabled(), castImageHosts: [...CAST_IMAGE_HOSTS] };
 };
 
 type Parsed = { name: string; path: string; format: LibraryFormat; newPrivate: boolean; showInRecent: boolean };
@@ -110,5 +112,14 @@ export const actions: Actions = {
 		if (!isOwner(locals.user)) throw error(403);
 		void runScan(true);
 		return { scanned: true };
+	},
+
+	// Owner switch: may this server fetch cast photos from the image hosts metadata files name?
+	// The checkbox only submits when checked. Takes effect at once: off stops both the fetching and
+	// the publishing of photo addresses (photos already on disk are simply no longer served).
+	castImages: async ({ request, locals }) => {
+		if (!isOwner(locals.user)) throw error(403);
+		setCastImages((await request.formData()).get('enabled') != null);
+		return { castSaved: true };
 	}
 };

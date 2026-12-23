@@ -25,7 +25,7 @@ install sets nothing. A blank value counts as unset (from 0.4.10).
 | `PREFER_HLS_TEXT_STREAMS` | `8` | Files with more embedded subtitle tracks than this are hinted to the apps to start on HLS; `0` never. |
 | `EMBEDDED_SUBS` | `1` | `off` stops extracting subtitle tracks from containers. |
 | `SUBS_CACHE_DIR` | `/transcodes/subcache` | Extracted subtitles. `off` keeps them in memory only. |
-| `IMAGE_CACHE_DIR` | `/transcodes/imgcache` | Resized artwork. `off` serves originals. |
+| `IMAGE_CACHE_DIR` | `/transcodes/imgcache` | Resized artwork and [cast photos](/docs/configuration/libraries/#cast-photos). `off` serves originals. |
 | `ORIGIN` | unset | Public URL, only behind a reverse proxy. See [Behind a reverse proxy](/docs/configuration/reverse-proxy/). |
 | `ADDRESS_HEADER`, `XFF_DEPTH`, `PROTOCOL_HEADER`, `HOST_HEADER` | unset, `1` | Reverse proxy headers. See [Behind a reverse proxy](/docs/configuration/reverse-proxy/). |
 | `KEEP_ALIVE_TIMEOUT`, `HEADERS_TIMEOUT` | `65`, `66` | Idle connection timeouts, in seconds. |

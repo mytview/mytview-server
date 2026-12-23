@@ -14,7 +14,10 @@
  * spike/hls-spike.mjs.
  */
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync, readdirSync } from 'node:fs';
+import {
+	existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync, readdirSync,
+	openSync, readSync, closeSync
+} from 'node:fs';
 import { rm, unlink, readdir } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import crypto from 'node:crypto';
@@ -62,7 +65,16 @@ interface Session {
 	duration: number;
 	/** The running encoder. `speed` = its steady-state measurement (see ADAPTIVE DOWNSCALE): the first
 	 *  real progress sample, and `done` once a verdict is in (or the job was throttled — proof of speed). */
-	active: { start: number; proc: ChildProcess; speed: { wall: number; out: number } | null; done: boolean } | null;
+	active: {
+		start: number;
+		proc: ChildProcess;
+		speed: { wall: number; out: number } | null;
+		done: boolean;
+		/** Copy runs: when the run began, on the CLOCK OF THE VOLUME the parts are written to (the
+		 *  mtime of a marker file written at spawn). The end-of-run check compares a part's mtime with
+		 *  it, and the transcode volume may be a network share with its own idea of the time. */
+		t0: number | null;
+	} | null;
 	createdAt: number;
 	lastAccess: number;
 	lastFetched: number; // highest segment the player has requested — the play head, for the ahead-throttle
@@ -86,8 +98,23 @@ interface Session {
 	 *  text-stream-heavy containers that choke a 2018 Samsung demuxer (contract §preferHls). */
 	copy: boolean;
 	/** Copy sessions: each segment's START time = a keyframe timestamp (greedy ≥ SEG apart, `copyBoundaries`).
-	 *  Drives both the playlist's real durations and the restart-at-boundary math in ffmpegArgs. */
+	 *  Drives the playlist's real durations. */
 	bounds: number[] | null;
+	/** Copy sessions: the file's keyframe scan. ffmpeg writes one PART per keyframe of it, in every run. */
+	scan: KeyScan | null;
+	/** Copy sessions: the part (keyframe index) each playlist segment starts at, plus one closing entry
+	 *  (the total part count), so segment n is the parts [partAt[n], partAt[n + 1]). */
+	partAt: number[] | null;
+	/** fMP4 copy sessions: the init section, kept from the first run that wrote one. Every run writes
+	 *  an equivalent one (same tracks, same time scales, no edit list), and a restart truncates the
+	 *  file while it rewrites it, so the session serves this copy instead of the file. */
+	init: Buffer | null;
+	/** …and the video track it declares (id + time scale): what reads a fragment's start time back. */
+	initVideo: { id: number; timescale: number } | null;
+	/** Codec of the audio stream this session carries (the AAC-from-TS repack in ffmpegArgs keys on it). */
+	acodec: string | null;
+	/** One "could not read a part's start time back" warning per session, not one per segment. */
+	warnedUnverified: boolean;
 	reqCopy: boolean; // what the caller ASKED for (reuse key) — copy may be refused for an ineligible codec
 	/** The copy allowlists the caller sent (`copyv` / `copya`), normalised — part of the reuse key:
 	 *  a session minted for a client that takes HEVC in TS must never be handed to one that doesn't. */
@@ -107,25 +134,81 @@ interface Session {
 }
 
 // ---- STREAM-COPY mode --------------------------------------------------------------------------
-// The engine's seek model — a VOD playlist up front, segment N restartable at its start time — was
+// The engine's seek model (a VOD playlist up front, segment N restartable at its start time) was
 // built on the encoder forcing a keyframe every SEG seconds. A copied stream can only be cut at the
-// source's own keyframes, so copy sessions carry their real segment starts (`bounds`) and the playlist
-// states the real durations. Verified offline against ffmpeg's actual cuts (10s-GOP HEVC and 1s-GOP
-// H.264): the hls muxer starts a new segment at the first keyframe ≥ (segment start + hls_time), which
-// `copyBoundaries` reproduces exactly, from any start.
+// source's own keyframes, and it has to be cut IDENTICALLY by every ffmpeg run of a session (the
+// from-zero one and every restart after a seek, a resume or an idle reap), because the playlist is
+// written once, up front, from a keyframe scan.
+//
+// ffmpeg's hls muxer does NOT cut "at the first keyframe at least hls_time after the previous cut".
+// It cuts on a GRID counted from the run's own first packet: split k happens at the first keyframe at
+// least k x hls_time past the run's start (hlsenc.c: `end_pts = recording_time * number`). The first
+// version of this mode assumed the former rule, checked it against a 10 s GOP and a 1 s GOP, where
+// the two rules happen to agree, and was wrong for every source whose GOP is shorter than the
+// segment and does not divide it, which is most real encodes (irregular, scene-cut GOPs). ffmpeg
+// wrote MORE files than the playlist listed, so the playlist's last entry was reached with 20 to 40%
+// of the film still unserved (field 2026-12: offline copies that ended at "about 70%", no error
+// anywhere; five films measured at 60 to 80%). And a restarted run anchors a NEW grid at its own
+// first packet, so it could never have reproduced the from-zero cuts anyway.
+//
+// So the muxer gets no say: `-hls_time` is one millisecond, which makes it start a new file at EVERY
+// keyframe, in every run, wherever the run started. Those files are PARTS, numbered by keyframe
+// (part k = the k-th keyframe of the scan; `-start_number` names a restart's first one). The
+// playlist's segments are OURS: each is a run of consecutive parts, one starting at every keyframe
+// at least SEG after the previous start (`copyBoundaries`), and the segment route streams a
+// segment's parts back to back.
+//
+// TIMESTAMPS are absolute and the same in every run:
+// - every run adds COPY_TS_OFFSET, so none ever sees a negative timestamp and ffmpeg's
+//   make-non-negative shift (which moved the from-zero run by the reorder delay, and no other run)
+//   never applies;
+// - fMP4 fragments carry their real decode time (`frag_discont`, no edit list). Left alone, the mp4
+//   muxer numbers every run's fragments from zero and puts the offset in THAT run's init section,
+//   which a player already holding the session's first init never reads: a resumed download got
+//   fragments stamped from zero in the middle of the film;
+// - a restart trims at the keyframe's DTS (ffmpeg's stream-copy start test is on DTS) after a coarse
+//   input seek, with the output offset computed from what ffmpeg will really subtract, so a restarted
+//   part IS the from-zero part: the same packets, timestamps within the source's own rounding.
+//
+// And nothing is taken on trust. Every segment handed out has its first part's timestamp read back
+// and compared with the keyframe the playlist promised (`verifyStart`), and a run that reaches the
+// end of the file must have written exactly one part per scanned keyframe. A file that fails either
+// check is not copied again by this process: its sessions encode.
+// Verified against the real ffmpeg in tests/hls-copy-real.test.ts (irregular GOPs with B-frames,
+// every restart point, TS and fMP4).
 const COPY_VIDEO = new Set(['h264', 'hevc']); // what MPEG-TS carries and the TV decoders take natively
 const COPY_AUDIO = new Set(['aac', 'ac3', 'eac3', 'mp3']);
-// A restart at boundary N must START on its keyframe. `-ss` alone lands on the container's cue index —
-// which is NOT every keyframe (field: a request for 31.333 landed on 20.917, nine seconds of pre-roll).
-// So: a COARSE input seek well before the boundary (wherever it lands is fine), then an exact OUTPUT-side
-// `-ss` that discards packets until the boundary. ffmpeg compares that threshold against DTS, and a
-// keyframe's DTS trails its PTS by the reorder lag — a threshold AT the keyframe's PTS skips it and lands
-// the NEXT one (field-verified) — hence the lead. Everything before the keyframe that survives the
-// threshold is dropped by copy's own wait-for-keyframe rule, and `-output_ts_offset` restores the
-// absolute timeline (verified: a restart's first packet matches the from-zero run's to the millisecond,
-// bar the muxer's one-time negative-DTS shift at a file's very start — two frames, within tolerance).
+// A restart must START on its keyframe. `-ss` alone lands on the container's cue index, which is NOT
+// every keyframe (field: a request for 31.333 landed on 20.917, nine seconds of pre-roll). So: a
+// COARSE input seek well before the keyframe (wherever it lands is fine), then an OUTPUT-side `-ss`
+// that discards packets until the keyframe. ffmpeg compares that threshold against DTS, so it sits a
+// hair before the keyframe's DTS: every earlier keyframe is below it, and the audio starts where the
+// from-zero run's part starts. Everything else below the threshold is dropped by copy's own
+// wait-for-keyframe rule.
 const COPY_COARSE_SEEK = 20;
-const COPY_TRIM_LEAD = 0.5;
+const COPY_TRIM_EPS = 0.0002;
+/** Added to every copy run's timestamps (seconds): keeps the first DTS of any stream positive (a
+ *  reordered video stream starts a few frames below zero), which is what makes a from-zero run and a
+ *  restart share one timeline. Players map a VOD playlist's first timestamp to zero themselves. */
+const COPY_TS_OFFSET = 10;
+/** MPEG-TS `-muxdelay`, pinned to ffmpeg's default so `verifyStart` knows the muxer's own PTS lead
+ *  (twice this). */
+const COPY_MUX_DELAY = 0.7;
+/** How far a part's read-back start may sit from its keyframe (seconds). Sources round to a
+ *  millisecond at worst; the next keyframe is a whole frame away at least. */
+const COPY_START_TOL = 0.0025;
+/** What makes the mp4 muxer write fragments any run can produce: absolute decode times and no index
+ *  box describing one fragment of a longer segment, no edit list (the tracks' real timestamps ARE the
+ *  sync), and no re-zeroing of the timeline. */
+const COPY_FMP4_OPTS = 'movflags=+frag_discont+skip_sidx:use_editlist=0:avoid_negative_ts=make_non_negative';
+/**
+ * The revision of what a copy session OUTPUTS (contract §Offline `hlsCopyRev`). A client keeps the
+ * value with a copy it stores offline; a higher value later means the stored copy came from a server
+ * whose copies are known to be wrong, and is fetched again.
+ *   2 (2026-12-22): one part per keyframe + absolute timestamps. Revision 1 (unnumbered) could end
+ *   20 to 40% early, and stamped a resumed download's later fragments from zero.
+ */
+export const HLS_COPY_REV = 2;
 const KEYFRAME_SCAN_BUDGET_MS = 4000; // wait this long for a first-time keyframe scan; beyond it, encode THIS session
 // A DOWNLOAD (contract §HLS: it sends `copyv`) has no start-latency to protect and its client counts
 // it against the COPY pool, so it waits for the scan rather than silently taking an encoder slot the
@@ -136,44 +219,112 @@ const KEYFRAME_SCAN_BUDGET_MS = 4000; // wait this long for a first-time keyfram
 // while the scan finishes in the background (memoised), and the next attempt copies.
 const KEYFRAME_SCAN_BUDGET_PATIENT_MS = 20_000;
 
-/** Copy-mode segment start times from a keyframe list: every keyframe at least `seg` after the previous
- *  start — ffmpeg's own cutting rule for a copied stream, so the playlist and the files agree. */
+/** A copy playlist's segment start times from the keyframe list: every keyframe at least `seg` after
+ *  the previous start. This is OUR grouping of the per-keyframe parts, not a prediction of where
+ *  ffmpeg cuts (it cuts at every keyframe), so it holds for any GOP structure. */
 export function copyBoundaries(keyframes: number[], seg = SEG): number[] {
 	const out: number[] = [];
 	for (const k of keyframes) if (!out.length || k >= out[out.length - 1] + seg) out.push(k);
 	return out;
 }
 
-// The source's keyframe timestamps — copy mode's one prerequisite. A demux-only packet scan (no decode;
-// I/O bound, about a second per GB on local disk), memoised per (path, mtime) and de-duplicated while
-// in flight. Bounded by a time budget at session start: within it, this session copies; beyond it,
+/** The same grouping as indices into the keyframe list, closed by the list's length: playlist
+ *  segment n is the parts [at[n], at[n + 1]). Keyframes at or past `end` start no segment (the last
+ *  segment simply runs to the end of the file). */
+export function copySegments(keyframes: number[], end = Infinity, seg = SEG): { bounds: number[]; partAt: number[] } {
+	const bounds: number[] = [];
+	const partAt: number[] = [];
+	keyframes.forEach((k, i) => {
+		if (k < end && (!bounds.length || k >= bounds[bounds.length - 1] + seg)) {
+			bounds.push(k);
+			partAt.push(i);
+		}
+	});
+	partAt.push(keyframes.length);
+	return { bounds, partAt };
+}
+
+// The source's keyframes: copy mode's one prerequisite. A demux-only packet scan (no decode; I/O
+// bound, about a second per GB on local disk), memoised per (path, mtime) and de-duplicated while in
+// flight. Bounded by a time budget at session start: within it, this session copies; beyond it,
 // this session ENCODES while the scan finishes in the background and the file's next session copies.
-// `end` = the last packet's timestamp: the stream's REAL end, which a container's declared duration can
-// overstate (a truncated or SponsorBlock-spliced file) — the copy playlist's last segment is clamped to it.
-type KeyScan = { keys: number[]; end: number };
+export type KeyScan = {
+	/** PTS of every keyframe ffmpeg starts a part at, in the file's own (demux) order and strictly
+	 *  rising: the muxer's test for a new file is "a video keyframe later than the last cut". */
+	keys: number[];
+	/** Each of those keyframes' DTS, where the container gives one (null for the first frames of a
+	 *  reordered stream): where a restart trims. */
+	dts: (number | null)[];
+	/** The last packet's timestamp: the stream's REAL end, which a container's declared duration can
+	 *  overstate (a truncated or spliced file). The copy playlist's last segment is clamped to it. */
+	end: number;
+	/** The video stream's time base [num, den] and the container's start time: ffmpeg rounds a seek
+	 *  to the first and subtracts the second, so a restart needs both to land exactly. */
+	tb: [number, number] | null;
+	start: number;
+};
+/** What a keyframe scan's ffprobe prints (`-of csv=p=1`: one `packet,pts,dts,flags` line per video
+ *  packet, then `stream,<time base>` and `format,<start time>`). Exported for its test. */
+export function parseKeyScan(stdout: string): KeyScan | null {
+	const num = (v: string | undefined) => (v && v !== 'N/A' ? Number(v) : NaN);
+	const keys: number[] = [];
+	const dts: (number | null)[] = [];
+	let end = 0;
+	let tb: [number, number] | null = null;
+	let start = 0;
+	for (const line of stdout.split('\n')) {
+		if (line.startsWith('packet,')) {
+			const f = line.split(',');
+			const t = num(f[1]);
+			if (!Number.isFinite(t)) continue; // no PTS: ffmpeg never cuts on such a packet either
+			if (t > end) end = t;
+			if (f[3]?.includes('K') && (!keys.length || t > keys[keys.length - 1])) {
+				const d = num(f[2]);
+				keys.push(t);
+				dts.push(Number.isFinite(d) ? d : null);
+			}
+		} else if (line.startsWith('stream,')) {
+			const m = /^stream,(\d+)\/(\d+)/.exec(line);
+			if (m && Number(m[1]) > 0 && Number(m[2]) > 0) tb = [Number(m[1]), Number(m[2])];
+		} else if (line.startsWith('format,')) {
+			const v = num(line.slice(7).split(',')[0]);
+			if (Number.isFinite(v)) start = v;
+		}
+	}
+	return keys.length ? { keys, dts, end, tb, start } : null;
+}
 const keyframeCache = new Map<string, KeyScan | null>();
 const keyframeScans = new Map<string, Promise<KeyScan | null>>();
+/** When a scan last FAILED, per key. A failure is remembered for a while (so a file that cannot be
+ *  scanned is encoded instead of asked about again on every request) but never for good, and never
+ *  on disk: the next attempt may find the share back, and a restart starts clean. */
+const keyframeFailedAt = new Map<string, number>();
+const KEYFRAME_RETRY_MS = 10 * 60_000;
 // The scan reads the WHOLE file (minutes for a 4 GB source over NFS), so its result is kept ON DISK
 // beside the transcode dir, keyed by path+mtime: a restart/redeploy used to forget every scan and
 // every mid-download task then sat on 503s while the same files were scanned again (owner field
-// 2026-09-24). Tiny JSON files; a source that changes (new mtime) simply gets a new key.
+// 2026-09-24). Tiny JSON files; a source that changes (new mtime) simply gets a new key. The `v2`
+// in the key retires the first format's files (PTS only, sorted, no DTS): they cannot place a restart.
 const keyframeDir = (): string | null => (HLS_DIR ? path.join(path.dirname(HLS_DIR), 'keyframes') : null);
 function keyframeFile(key: string): string | null {
 	const dir = keyframeDir();
-	return dir ? path.join(dir, crypto.createHash('sha1').update(key).digest('hex') + '.json') : null;
+	return dir ? path.join(dir, crypto.createHash('sha1').update('v2|' + key).digest('hex') + '.json') : null;
 }
-function readKeyframes(key: string): KeyScan | null | undefined {
+function readKeyframes(key: string): KeyScan | undefined {
 	const f = keyframeFile(key);
 	if (!f || !existsSync(f)) return undefined;
 	try {
-		const v = JSON.parse(readFileSync(f, 'utf8')) as { keys?: number[]; end?: number } | null;
-		if (v == null) return null;
-		return Array.isArray(v.keys) && typeof v.end === 'number' ? { keys: v.keys, end: v.end } : undefined;
+		const v = JSON.parse(readFileSync(f, 'utf8')) as Partial<KeyScan> | null;
+		if (
+			!v || !Array.isArray(v.keys) || !Array.isArray(v.dts) || v.keys.length !== v.dts.length ||
+			!v.keys.length || typeof v.end !== 'number' || typeof v.start !== 'number'
+		) return undefined;
+		return { keys: v.keys, dts: v.dts, end: v.end, tb: Array.isArray(v.tb) ? v.tb : null, start: v.start };
 	} catch {
 		return undefined;
 	}
 }
-function writeKeyframes(key: string, r: KeyScan | null): void {
+function writeKeyframes(key: string, r: KeyScan): void {
 	const f = keyframeFile(key);
 	if (!f) return;
 	try {
@@ -186,7 +337,8 @@ function writeKeyframes(key: string, r: KeyScan | null): void {
 }
 function scanKeyframes(abs: string, key: string): Promise<KeyScan | null> {
 	const cached = keyframeCache.get(key);
-	if (cached !== undefined) return Promise.resolve(cached);
+	if (cached) return Promise.resolve(cached);
+	if (cached === null && Date.now() - (keyframeFailedAt.get(key) ?? 0) < KEYFRAME_RETRY_MS) return Promise.resolve(null);
 	const onDisk = readKeyframes(key);
 	if (onDisk !== undefined) {
 		if (keyframeCache.size >= PROBE_CACHE_MAX) keyframeCache.clear();
@@ -197,35 +349,36 @@ function scanKeyframes(abs: string, key: string): Promise<KeyScan | null> {
 	if (!p) {
 		p = execFileP(
 			'ffprobe',
-			['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time,flags', '-of', 'csv=p=0', abs],
-			{ timeout: 600_000, killSignal: 'SIGKILL', maxBuffer: 64 << 20 }
+			// `V:0` = the first real video stream, the one ffmpeg maps (`v:0` can be an attached cover).
+			['-v', 'error', '-select_streams', 'V:0', '-show_entries',
+				'packet=pts_time,dts_time,flags:stream=time_base:format=start_time', '-of', 'csv=p=1', abs],
+			{ timeout: 600_000, killSignal: 'SIGKILL', maxBuffer: 128 << 20 }
 		)
-			.then(({ stdout }) => {
-				const out: number[] = [];
-				let end = 0;
-				for (const line of stdout.split('\n')) {
-					const c = line.indexOf(',');
-					if (c < 0) continue;
-					const t = Number(line.slice(0, c));
-					if (!Number.isFinite(t)) continue;
-					if (t > end) end = t;
-					if (line.indexOf('K', c) >= 0) out.push(t);
-				}
-				out.sort((a, b) => a - b);
-				return out.length ? { keys: out, end } : null;
+			.then(({ stdout }) => parseKeyScan(stdout))
+			.catch((e) => {
+				console.warn(`[mytview] HLS: keyframe scan failed for ${abs}: ${(e as Error).message?.split('\n')[0] ?? e}`);
+				return null;
 			})
-			.catch(() => null)
 			.then((r) => {
-				if (keyframeCache.size >= PROBE_CACHE_MAX) keyframeCache.clear();
+				if (keyframeCache.size >= PROBE_CACHE_MAX) {
+					keyframeCache.clear();
+					keyframeFailedAt.clear();
+				}
 				keyframeCache.set(key, r);
 				keyframeScans.delete(key);
-				writeKeyframes(key, r);
+				if (r) writeKeyframes(key, r);
+				else keyframeFailedAt.set(key, Date.now());
 				return r;
 			});
 		keyframeScans.set(key, p);
 	}
 	return p;
 }
+
+/** Files this process caught ffmpeg cutting or stamping differently from their keyframe scan
+ *  (`verifyStart`, the end-of-run count). They are not copied again until a restart: an encode is
+ *  always right, a copy that disagrees with its own playlist never is. */
+const copyUnsafe = new Set<string>();
 
 /** The audio streams' codecs by absolute index — copy eligibility is per CHOSEN track (a DTS track
  *  can't ride in TS; the same file's AAC track can). */
@@ -263,6 +416,178 @@ const segName = (s: Session, n: number) => `seg${String(n).padStart(5, '0')}.${s
 const segPath = (s: Session, n: number) => path.join(s.dir, segName(s, n));
 const INIT_NAME = 'init.mp4';
 const initPath = (s: Session) => path.join(s.dir, INIT_NAME);
+// Copy sessions: `segNNNNN` exists only as a URL. On disk there is one PART per source keyframe.
+const partPath = (s: Session, k: number) => path.join(s.dir, `p${String(k).padStart(6, '0')}.${s.fmp4 ? 'm4s' : 'ts'}`);
+
+/** The files that make up playlist segment `n`, in order: an encode's one segment file, or a copy's
+ *  parts from the segment's keyframe up to the next segment's. Empty past the end of a copy. */
+function segFiles(s: Session, n: number): string[] {
+	if (!s.partAt) return [segPath(s, n)];
+	if (n < 0 || n >= s.partAt.length - 1) return [];
+	const out: string[] = [];
+	for (let k = s.partAt[n]; k < s.partAt[n + 1]; k++) out.push(partPath(s, k));
+	return out;
+}
+/** Segment `n` is completely written. ffmpeg renames a file into place only once it is whole, and
+ *  writes a run's parts in order, so the LAST part is the one that is usually still missing. */
+function segReady(s: Session, n: number): boolean {
+	if (!s.partAt) return existsSync(segPath(s, n));
+	if (n < 0 || n >= s.partAt.length - 1) return false;
+	for (let k = s.partAt[n + 1] - 1; k >= s.partAt[n]; k--) if (!existsSync(partPath(s, k))) return false;
+	return true;
+}
+
+// ---- Reading a part's start time back (`verifyStart`) -------------------------------------------
+function readHead(file: string, bytes: number): Buffer {
+	const fd = openSync(file, 'r');
+	try {
+		const b = Buffer.alloc(bytes);
+		return b.subarray(0, readSync(fd, b, 0, bytes, 0));
+	} finally {
+		closeSync(fd);
+	}
+}
+/** ISO BMFF boxes in buf[from, to): [type, payload start, end]. A box cut off by the buffer's end
+ *  (we only ever read a file's head) is reported up to there. */
+function* boxes(buf: Buffer, from: number, to: number): Generator<[string, number, number]> {
+	let o = from;
+	while (o + 8 <= to) {
+		let size = buf.readUInt32BE(o);
+		let hdr = 8;
+		if (size === 1) {
+			if (o + 16 > to) return;
+			size = Number(buf.readBigUInt64BE(o + 8));
+			hdr = 16;
+		} else if (size === 0) size = to - o;
+		if (size < hdr) return;
+		yield [buf.toString('latin1', o + 4, o + 8), o + hdr, Math.min(to, o + size)];
+		o += size;
+	}
+}
+/** The video track an fMP4 init section declares: its id and time scale. */
+export function fmp4VideoTrack(init: Buffer): { id: number; timescale: number } | null {
+	for (const [t, a, b] of boxes(init, 0, init.length)) {
+		if (t !== 'moov') continue;
+		for (const [t2, a2, b2] of boxes(init, a, b)) {
+			if (t2 !== 'trak') continue;
+			let id = 0;
+			let timescale = 0;
+			let video = false;
+			for (const [t3, a3, b3] of boxes(init, a2, b2)) {
+				if (t3 === 'tkhd') id = init.readUInt32BE(a3 + (init[a3] === 1 ? 20 : 12));
+				else if (t3 === 'mdia') {
+					for (const [t4, a4] of boxes(init, a3, b3)) {
+						if (t4 === 'mdhd') timescale = init.readUInt32BE(a4 + (init[a4] === 1 ? 20 : 12));
+						else if (t4 === 'hdlr') video = init.toString('latin1', a4 + 8, a4 + 12) === 'vide';
+					}
+				}
+			}
+			if (video && id && timescale) return { id, timescale };
+		}
+	}
+	return null;
+}
+/** Presentation time (seconds) of the first video sample of an fMP4 fragment, from the head of its
+ *  file: the track's base decode time plus that sample's composition offset. null = not readable. */
+export function fmp4StartPts(head: Buffer, track: { id: number; timescale: number }): number | null {
+	for (const [t, a, b] of boxes(head, 0, head.length)) {
+		if (t !== 'moof') continue;
+		for (const [t2, a2, b2] of boxes(head, a, b)) {
+			if (t2 !== 'traf') continue;
+			let id = 0;
+			let base: number | null = null;
+			let offset: number | null = null;
+			for (const [t3, a3, b3] of boxes(head, a2, b2)) {
+				if (t3 === 'tfhd') id = head.readUInt32BE(a3 + 4);
+				else if (t3 === 'tfdt') base = head[a3] === 1 ? Number(head.readBigUInt64BE(a3 + 4)) : head.readUInt32BE(a3 + 4);
+				else if (t3 === 'trun' && offset == null) {
+					const flags = head.readUInt32BE(a3) & 0xffffff;
+					if (!(flags & 0x800)) offset = 0; // no per-sample composition offsets: pts = dts
+					else {
+						// sample_count, [data_offset], [first_sample_flags], then per sample [duration][size][flags][offset]
+						const o = a3 + 8 + (flags & 1 ? 4 : 0) + (flags & 4 ? 4 : 0) +
+							(flags & 0x100 ? 4 : 0) + (flags & 0x200 ? 4 : 0) + (flags & 0x400 ? 4 : 0);
+						if (o + 4 <= b3) offset = head[a3] === 0 ? head.readUInt32BE(o) : head.readInt32BE(o);
+					}
+				}
+			}
+			if (id === track.id) return base != null && offset != null ? (base + offset) / track.timescale : null;
+		}
+		return null;
+	}
+	return null;
+}
+/** PTS (seconds) of the first video PES in the head of an MPEG-TS file. null = not readable. */
+export function tsStartPts(head: Buffer): number | null {
+	for (let o = 0; o + 188 <= head.length; o += 188) {
+		if (head[o] !== 0x47) return null;
+		const adaptation = (head[o + 3] >> 4) & 3;
+		if (!(head[o + 1] & 0x40) || !(adaptation & 1)) continue; // not the start of a payload unit
+		const p = o + 4 + (adaptation & 2 ? 1 + head[o + 4] : 0);
+		if (p + 14 > o + 188) continue;
+		if (head[p] !== 0 || head[p + 1] !== 0 || head[p + 2] !== 1) continue; // a table (PAT/PMT), not a PES
+		if (head[p + 3] < 0xe0 || head[p + 3] > 0xef) continue; // an audio PES
+		if (!(head[p + 7] & 0x80)) return null;
+		const q = p + 9;
+		return (
+			(((head[q] >> 1) & 7) * 2 ** 30 + (head[q + 1] << 22) + ((head[q + 2] >> 1) << 15) + (head[q + 3] << 7) + (head[q + 4] >> 1)) /
+			90000
+		);
+	}
+	return null;
+}
+const TS_PTS_WRAP = 2 ** 33 / 90000; // a 33-bit PTS wraps after 26.5 hours
+
+/** This file cannot be copied faithfully: retire it from copy mode for the life of the process and
+ *  drop the session (its remaining requests then answer like any expired session: the client mints
+ *  a new one, which encodes). */
+function retireCopy(s: Session, why: string): void {
+	if (copyUnsafe.size >= PROBE_CACHE_MAX) copyUnsafe.clear();
+	copyUnsafe.add(s.probeKey);
+	console.error(
+		`[mytview] HLS copy: ${s.videoId}: ${why}. ` +
+			`This file is not copied again until the server restarts: it is encoded instead.`
+	);
+	destroySession(s);
+	sessions.delete(s.id);
+}
+
+/** Read back where copy segment `n` really starts and hold it against the keyframe the playlist
+ *  promised. A copy whose files and playlist disagree plays the wrong picture at every seek and, for
+ *  a download, ends early with no error anywhere, so a mismatch retires the file from copy mode
+ *  rather than serve it. true = verified, or not readable (said once per session). */
+function verifyStart(s: Session, n: number, file: string): boolean {
+	if (!s.scan || !s.partAt) return true;
+	const k = s.partAt[n];
+	const want = s.scan.keys[k] - s.scan.start + COPY_TS_OFFSET + (s.fmp4 ? 0 : 2 * COPY_MUX_DELAY);
+	let got: number | null = null;
+	try {
+		if (s.fmp4) {
+			s.initVideo ??= s.init ? fmp4VideoTrack(s.init) : null;
+			if (!s.initVideo && existsSync(initPath(s))) s.initVideo = fmp4VideoTrack(readFileSync(initPath(s)));
+			got = s.initVideo ? fmp4StartPts(readHead(file, 65536), s.initVideo) : null;
+		} else {
+			got = tsStartPts(readHead(file, 188 * 64));
+		}
+	} catch {
+		got = null;
+	}
+	if (got == null) {
+		if (!s.warnedUnverified) {
+			s.warnedUnverified = true;
+			console.warn(`[mytview] HLS copy: ${s.videoId}: could not read a part's start time back, serving it unverified`);
+		}
+		return true;
+	}
+	let d = got - want;
+	if (!s.fmp4) d -= Math.round(d / TS_PTS_WRAP) * TS_PTS_WRAP;
+	if (Math.abs(d) <= COPY_START_TOL) return true;
+	retireCopy(
+		s,
+		`segment ${n} (keyframe ${k}) starts at ${got.toFixed(3)} s where the keyframe scan puts it at ${want.toFixed(3)} s`
+	);
+	return false;
+}
 
 async function probeDuration(abs: string): Promise<number | null> {
 	try {
@@ -421,22 +746,48 @@ async function probeFile(srcAbs: string, cacheKey: string) {
 /** The file's REAL probe (memoised with the session's) for a video row, or null when HLS is off, the
  *  row is unknown or the file can't be resolved. */
 async function probeForVideo(videoId: string) {
+	const r = await probeKeyed(videoId);
+	return r ? r.probe : null;
+}
+async function probeKeyed(videoId: string) {
 	if (!HLS_DIR) return null;
+	const src = await sourceOf(videoId);
+	return src ? { probe: await probeFile(src.srcAbs, src.key), key: src.key } : null;
+}
+/** A video row's file on disk and the (path, mtime) key every per-file memo here shares. null for
+ *  an unknown row or a file that can't be resolved (vanished, or a federated row: no local file). */
+async function sourceOf(videoId: string): Promise<{ srcAbs: string; key: string } | null> {
 	const row = db().prepare('SELECT video_path FROM videos WHERE id = ?').get(videoId) as
 		| { video_path: string }
 		| undefined;
 	if (!row) return null;
-	let srcAbs: string;
-	let mtimeMs: number;
 	try {
 		const r = await resolveInMediaRoot(row.video_path);
-		srcAbs = r.absPath;
-		mtimeMs = r.stat.mtimeMs;
+		return { srcAbs: r.absPath, key: `${r.absPath}:${r.stat.mtimeMs}` };
 	} catch {
 		return null;
 	}
-	return probeFile(srcAbs, `${srcAbs}:${mtimeMs}`);
 }
+
+/** The file's REAL duration in seconds (the container's, probed). A sidecar or NFO states the length
+ *  of what was PUBLISHED; the file on disk can be shorter (segments cut out after the fact) and
+ *  everything that compares a play position with "the end" has to use this one (playduration.ts).
+ *  Memoised with the session probe; with HLS off it is one duration-only header read per (path,
+ *  mtime), so the watched threshold does not depend on whether live transcoding is switched on.
+ *  null when the file can't be resolved or probed (no ffprobe on the host included). */
+export async function realDuration(videoId: string): Promise<number | null> {
+	const src = await sourceOf(videoId);
+	if (!src) return null;
+	if (HLS_DIR) return (await probeFile(src.srcAbs, src.key)).duration;
+	let d = durationOnly.get(src.key);
+	if (d === undefined) {
+		d = await probeDuration(src.srcAbs);
+		if (durationOnly.size >= PROBE_CACHE_MAX) durationOnly.clear();
+		durationOnly.set(src.key, d);
+	}
+	return d;
+}
+const durationOnly = new Map<string, number | null>();
 
 /** The DEFAULT audio stream's codec from a probe (the stream the file flags default, else the first). */
 function defaultAudioCodec(p: Awaited<ReturnType<typeof probeFile>>): string | null {
@@ -452,8 +803,9 @@ function defaultAudioCodec(p: Awaited<ReturnType<typeof probeFile>>): string | n
  *  H.264 + DTS MKV used to cost an x264 encode for its soundtrack alone). Memoised with the session
  *  probe, so the second ask is free. false when HLS is off or unprobeable. */
 export async function copyEligible(videoId: string, copyVideo: Set<string> | null): Promise<boolean> {
-	const p = await probeForVideo(videoId);
-	if (!p) return false;
+	const r = await probeKeyed(videoId);
+	if (!r || copyUnsafe.has(r.key)) return false; // a file caught disagreeing with its own scan is encoded
+	const p = r.probe;
 	return !!(p.vcodec && COPY_VIDEO.has(p.vcodec) && (copyVideo == null || copyVideo.has(p.vcodec)));
 }
 
@@ -637,11 +989,13 @@ async function startHlsSessionImpl(
 	const hdr = probed.hdr;
 	// Copy eligibility: what TS can carry for the chosen track pair. Refused silently → a normal encode.
 	let bounds: number[] | null = null;
+	let partAt: number[] | null = null;
+	let keyScan: KeyScan | null = null;
 	let copyEnd = duration;
 	let audioCopy = false;
-	if (wantCopy) {
-		const aIdx = audioIndex ?? probed.audio ?? [...probed.acodecs.keys()][0];
-		const acodec = aIdx != null ? probed.acodecs.get(aIdx) : undefined;
+	const aIdx = audioIndex ?? probed.audio ?? [...probed.acodecs.keys()][0];
+	const acodec = aIdx != null ? probed.acodecs.get(aIdx) : undefined;
+	if (wantCopy && !copyUnsafe.has(cacheKey)) {
 		const vOk = probed.vcodec && COPY_VIDEO.has(probed.vcodec) && (copyVideo == null || copyVideo.has(probed.vcodec));
 		// The VIDEO decides whether this is a copy. The audio rides untouched when TS carries it AND
 		// the caller's decoders take it (`copya`); otherwise only the audio is encoded, to AAC — a
@@ -657,12 +1011,17 @@ async function startHlsSessionImpl(
 			if (scan) {
 				// The playlist must end where the DATA ends, not where the header claims it does.
 				copyEnd = Math.min(duration, scan.end + 0.1);
-				const inRange = scan.keys.filter((t) => t < copyEnd);
-				bounds = inRange.length ? copyBoundaries(inRange) : null;
-			} else if (download) {
+				const seg = copySegments(scan.keys, copyEnd);
+				if (seg.bounds.length) {
+					bounds = seg.bounds;
+					partAt = seg.partAt;
+					keyScan = scan;
+				}
+			} else if (scan === undefined && download) {
 				// A download would rather come back in a moment than take an encoder slot its client
 				// never reserved: say WAIT, the scan keeps running (memoised; a 4 GB file over NFS can
-				// take minutes the first time).
+				// take minutes the first time). A scan that FAILED (null) is not worth waiting for:
+				// that download encodes, like any file that can't be copied.
 				throw new HlsBusyError('keyframe scan running', 20);
 			}
 		}
@@ -725,7 +1084,8 @@ async function startHlsSessionImpl(
 		// their size; playback keeps the source resolution until the host proves it can't keep up.
 		probeKey: cacheKey, scaleStep: download ? (scaledSize(probed.width, probed.height, 1) ? 1 : 0) : (slowSources.get(cacheKey) ?? 0),
 		copy: bounds != null, bounds, reqCopy: wantCopy, copyKey, audioCopy: bounds != null && audioCopy, download,
-		fmp4: bounds != null && fmp4, vcodec: probed.vcodec
+		fmp4: bounds != null && fmp4, vcodec: probed.vcodec,
+		scan: keyScan, partAt, init: null, initVideo: null, acodec: acodec ?? null, warnedUnverified: false
 	});
 	startGc();
 	return { sid, playlist: buildPlaylist(sessions.get(sid)!) };
@@ -766,20 +1126,29 @@ export function hlsSessionFed(sid: string): { linkId: number; key: string } | nu
 	return sessions.get(sid)?.fed ?? null;
 }
 
-/** The fMP4 init section of a copy session (ensures the from-zero run has started, waits for the
- *  file). null for a TS session, an unknown session, or a timeout. */
-export async function hlsInit(sid: string): Promise<string | null> {
+/** The fMP4 init section of a copy session (ensures a run has started, waits for its file). null for
+ *  a TS session, an unknown session, or a timeout. Served from the session's own copy once read: every
+ *  run writes an equivalent init, and a restart empties the file while it rewrites it. */
+export async function hlsInit(sid: string): Promise<Buffer | null> {
 	const s = sessions.get(sid);
 	if (!s || !s.fmp4) return null;
 	s.lastAccess = Date.now();
 	s.everFetched = true;
+	if (s.init) return s.init;
 	if (!ensureCovers(s, s.lastFetched)) return null;
 	// ffmpeg CREATES the init file at header time and FILLS it when the first fragment flushes, so
 	// "exists" served a 0-byte init.mp4 to the first request of every session (rig 2026-09-26: the
 	// Android client read it as an empty file and failed the download; AVFoundation had been racing it
-	// too). Ready = non-empty AND a segment has landed (segments rename in only after the init is final).
+	// too). Ready = non-empty AND a part has landed (parts rename in only after the init is final).
 	if (!(await waitForInit(s, 45000))) return null;
-	return initPath(s);
+	try {
+		const init = readFileSync(initPath(s));
+		if (!init.length) return null;
+		s.init = init;
+		return init;
+	} catch {
+		return null;
+	}
 }
 
 async function waitForInit(s: Session, ms: number): Promise<boolean> {
@@ -790,7 +1159,7 @@ async function waitForInit(s: Session, ms: number): Promise<boolean> {
 		} catch {
 			return false;
 		}
-		return readdirSync(s.dir).some((f) => /^seg\d+\.m4s$/.test(f));
+		return readdirSync(s.dir).some((f) => /^p\d+\.m4s$/.test(f));
 	};
 	while (Date.now() < deadline) {
 		if (ready()) return true;
@@ -799,7 +1168,7 @@ async function waitForInit(s: Session, ms: number): Promise<boolean> {
 	return ready();
 }
 
-export async function hlsSegment(sid: string, n: number): Promise<string | null> {
+export async function hlsSegment(sid: string, n: number): Promise<string[] | null> {
 	const s = sessions.get(sid);
 	if (!s || !Number.isInteger(n) || n < 0) return null;
 	if (s.copy && s.bounds && n >= s.bounds.length) return null; // past the last real segment
@@ -808,21 +1177,32 @@ export async function hlsSegment(sid: string, n: number): Promise<string | null>
 	s.everFetched = true; // now someone's live playback — no longer reusable/evictable at mint time
 	if (!ensureCovers(s, n)) return null; // concurrency-capped
 	// 45s (not 30) so a slow NAS CPU's first segment / cold far-seek of a 4K HEVC/AV1 source isn't a false 503.
-	if (!(await waitFor(segPath(s, n), 45000))) return null;
+	if (!(await waitForSeg(s, n, 45000))) return null;
+	if (sessions.get(sid) !== s) return null; // retired or torn down while we waited
 	s.lastAccess = Date.now();
+	const files = segFiles(s, n);
+	if (s.copy && s.scan && s.partAt) {
+		// The file after a copy's LAST part must not exist: ffmpeg cutting more often than the scan
+		// counted would have put the film's real ending there (the end-of-run check, without its race).
+		if (n === s.partAt.length - 2 && existsSync(partPath(s, s.scan.keys.length))) {
+			retireCopy(s, `ffmpeg wrote more parts than the file has keyframes (${s.scan.keys.length})`);
+			return null;
+		}
+		if (!verifyStart(s, n, files[0])) return null;
+	}
 	// Rolling cap: drop the segment SEG_KEEP behind this one (a seek back beyond the window just restarts).
 	// Bounds one long watch's disk without touching the recent seek-back range or the frontier cache.
 	if (n - SEG_KEEP >= 0) {
-		void unlink(segPath(s, n - SEG_KEEP)).catch(() => {});
+		for (const f of segFiles(s, n - SEG_KEEP)) void unlink(f).catch(() => {});
 	}
-	return segPath(s, n);
+	return files;
 }
 
 /** First not-yet-produced segment — the active job's frontier. Forward-only cached (`s.frontier`, reset to the
  *  job's start on spawn) so repeated calls don't rescan the whole produced range. */
 function frontier(s: Session): number {
 	let k = Math.max(s.active?.start ?? 0, s.frontier);
-	while (existsSync(segPath(s, k))) k++;
+	while (segReady(s, k)) k++;
 	s.frontier = k;
 	return k;
 }
@@ -850,7 +1230,7 @@ function copyCount(): number {
 /** Ensure segment `n` is produced or coming. Returns false only when a NEW encode would exceed the
  *  concurrency cap (the caller 503s). */
 function ensureCovers(s: Session, n: number): boolean {
-	if (existsSync(segPath(s, n))) return true; // already produced (any region ever transcoded here)
+	if (segReady(s, n)) return true; // already produced (any region ever transcoded here)
 	// The player wants a segment that isn't produced yet — if the encoder is throttle-frozen, resume it NOW
 	// rather than wait up to a GC tick (a forward seek just past the frozen frontier would otherwise risk the
 	// 45s segment timeout → 503).
@@ -906,8 +1286,22 @@ function onProgress(s: Session, job: NonNullable<Session['active']>, out: number
 
 function spawnAt(s: Session, start: number) {
 	if (s.active) s.active.proc.kill('SIGKILL'); // abandon the position the user left
-	const proc = spawn('ffmpeg', ffmpegArgs(s, start), { stdio: ['ignore', 'pipe', 'pipe'] });
-	const job = { start, proc, speed: null as { wall: number; out: number } | null, done: false };
+	// A copy restarts ON a keyframe, which needs that keyframe's DTS. The few without one (the first
+	// frames of a reordered stream) are seconds into the file: run from the top instead.
+	const plan = s.copy ? copySeek(s, start) : null;
+	if (plan && plan.first === 0) start = 0;
+	let t0: number | null = null;
+	if (plan) {
+		try {
+			const marker = path.join(s.dir, 'run');
+			writeFileSync(marker, '');
+			t0 = statSync(marker).mtimeMs;
+		} catch {
+			t0 = null; // no marker, no mtime half of the end-of-run check
+		}
+	}
+	const proc = spawn('ffmpeg', ffmpegArgs(s, start, plan), { stdio: ['ignore', 'pipe', 'pipe'] });
+	const job = { start, proc, speed: null as { wall: number; out: number } | null, done: false, t0 };
 	s.active = job;
 	// -progress feed (stdout; always drained, so the pipe can never fill and block ffmpeg).
 	let buf = '';
@@ -944,6 +1338,24 @@ function spawnAt(s: Session, start: number) {
 			s.active = null;
 			s.paused = false;
 		}
+		// A copy run that reached the END of the file wrote one part per keyframe of the scan: its last
+		// part is the last keyframe's, written by THIS run, and there is none after it. Anything else
+		// means ffmpeg and the scan disagree about where the keyframes are, and every segment this
+		// session's playlist names is suspect. (A killed run exits by signal, code null, and proves nothing.)
+		if (code === 0 && s.copy && s.scan && sessions.get(s.id) === s) {
+			const last = s.scan.keys.length - 1;
+			let why: string | null = null;
+			if (existsSync(partPath(s, last + 1))) why = `ffmpeg wrote more parts than the file has keyframes (${last + 1})`;
+			else {
+				try {
+					const m = statSync(partPath(s, last)).mtimeMs;
+					if (job.t0 != null && m < job.t0) why = `a run reached the end of the file without writing its last keyframe's part (${last})`;
+				} catch {
+					why = `a run reached the end of the file without writing its last keyframe's part (${last})`;
+				}
+			}
+			if (why) retireCopy(s, why);
+		}
 		// Most specific first: a tonemap_vaapi failure also matches the generic VAAPI and CPU-tonemap patterns,
 		// and must disable only the GPU tonemap — not VAAPI for every SDR stream, nor the CPU tonemap.
 		if (code && code !== 0 && !gpuTonemapDisabled && /tonemap_vaapi/i.test(err)) {
@@ -960,17 +1372,41 @@ function spawnAt(s: Session, start: number) {
 	});
 }
 
-function ffmpegArgs(s: Session, start: number): string[] {
+/** Where a copy run for playlist segment `start` begins: the ffmpeg seek/offset arguments and the
+ *  number of its first part. See the block comment at COPY_COARSE_SEEK. Exported for its test. */
+export function copySeek(
+	s: Pick<Session, 'scan' | 'partAt'>,
+	start: number
+): { pre: string[]; post: string[]; first: number } {
+	const zero = { pre: [] as string[], post: ['-output_ts_offset', String(COPY_TS_OFFSET)], first: 0 };
+	const scan = s.scan;
+	const k = s.partAt?.[start] ?? 0;
+	const dts = scan?.dts[k];
+	if (!scan || k <= 0 || dts == null) return zero;
+	// Everything below is in microseconds as ffmpeg will parse it, so what we compute IS what it does.
+	// The coarse seek sits on the video stream's own tick: ffmpeg shifts every packet by the seek
+	// position ROUNDED to that tick, and a seek between ticks would move the keyframe by the remainder.
+	const tick = scan.tb ? scan.tb[0] / scan.tb[1] : 0;
+	let seekAt = Math.max(scan.start, dts - COPY_COARSE_SEEK);
+	if (tick > 0) seekAt = Math.floor(seekAt / tick + 1e-6) * tick;
+	const inUs = Math.max(0, Math.round((seekAt - scan.start) * 1e6));
+	const relUs = Math.round((dts - COPY_TRIM_EPS - scan.start) * 1e6) - inUs;
+	if (relUs <= 0) return zero; // the keyframe is at the very start: a run from the top is that run
+	// The output trim is subtracted from the timestamps rounded to the stream's tick too; adding back
+	// exactly that (plus the seek and the constant offset) puts every packet where the from-zero run does.
+	const cut = tick > 0 ? Math.round(relUs / 1e6 / tick) * tick : relUs / 1e6;
+	const offset = cut + inUs / 1e6 + COPY_TS_OFFSET;
+	return {
+		pre: ['-ss', (inUs / 1e6).toFixed(6)],
+		post: ['-ss', (relUs / 1e6).toFixed(6), '-output_ts_offset', offset.toFixed(6)],
+		first: k
+	};
+}
+
+function ffmpegArgs(s: Session, start: number, plan: ReturnType<typeof copySeek> | null = null): string[] {
 	if (s.copy && s.bounds) {
-		// STREAM COPY — see the block comment at COPY_COARSE_SEEK for why the seek is built this way.
-		const t = s.bounds[start] ?? s.bounds[s.bounds.length - 1];
-		const trimAt = t - COPY_TRIM_LEAD;
-		const inSeek = Math.max(0, t - COPY_COARSE_SEEK);
-		// Within the lead of the file's start there is nothing to trim: play from the first packet, and
-		// the first segment IS boundary 0 (the from-zero run is what the boundaries were verified against).
-		const seek = trimAt > 0
-			? { pre: ['-ss', String(inSeek)], post: ['-ss', String(trimAt - inSeek), '-output_ts_offset', String(trimAt)] }
-			: { pre: [], post: [] };
+		// STREAM COPY: one part per source keyframe, see the block comment at "STREAM-COPY mode".
+		const seek = plan ?? copySeek(s, start);
 		return [
 			'-nostdin', '-y',
 			// The ahead-throttle runs off THIS feed for a copy (see onProgress): a fine period keeps the
@@ -980,14 +1416,23 @@ function ffmpegArgs(s: Session, start: number): string[] {
 			'-map', '0:V:0', '-map', s.audio != null ? `0:${s.audio}` : '0:a:0?',
 			'-c:v', 'copy', '-sn', '-dn', // text + data tracks dropped: the demuxer relief this mode exists for
 			// Audio untouched when TS carries it and the caller decodes it; else AAC (the only encode a
-			// copy session ever does — contract §HLS `copya`).
-			...(s.audioCopy ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '160k', '-ac', '2']),
+			// copy session ever does — contract §HLS `copya`). AAC out of an MPEG-TS source is ADTS-framed,
+			// which MP4 refuses: the repack is a no-op for AAC that is already bare (hlsenc switches the
+			// muxer's own automatic one off).
+			...(s.audioCopy
+				? ['-c:a', 'copy', ...(s.fmp4 && s.acodec === 'aac' ? ['-bsf:a', 'aac_adtstoasc'] : [])]
+				: ['-c:a', 'aac', '-b:a', '160k', '-ac', '2']),
 			// fMP4: Apple takes HEVC in HLS only as CMAF, and only tagged `hvc1` (not ffmpeg's default `hev1`).
 			...(s.fmp4 && s.vcodec === 'hevc' ? ['-tag:v', 'hvc1'] : []),
-			'-f', 'hls', '-hls_time', String(SEG), '-hls_list_size', '0', '-start_number', String(start),
+			...(s.fmp4 ? [] : ['-muxdelay', String(COPY_MUX_DELAY)]),
+			// `-hls_time` of a millisecond = a new file at every keyframe. ffmpeg's own playlist is never
+			// read; one entry keeps it from rewriting an ever longer file per part.
+			'-f', 'hls', '-hls_time', '0.001', '-hls_list_size', '1', '-start_number', String(seek.first),
 			'-hls_flags', 'temp_file',
-			...(s.fmp4 ? ['-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', INIT_NAME] : []),
-			'-hls_segment_filename', path.join(s.dir, `seg%05d.${s.fmp4 ? 'm4s' : 'ts'}`),
+			...(s.fmp4
+				? ['-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', INIT_NAME, '-hls_segment_options', COPY_FMP4_OPTS]
+				: []),
+			'-hls_segment_filename', path.join(s.dir, `p%06d.${s.fmp4 ? 'm4s' : 'ts'}`),
 			path.join(s.dir, 'ff.m3u8')
 		];
 	}
@@ -1032,13 +1477,14 @@ function ffmpegArgs(s: Session, start: number): string[] {
 	];
 }
 
-async function waitFor(p: string, ms: number): Promise<boolean> {
+async function waitForSeg(s: Session, n: number, ms: number): Promise<boolean> {
 	const deadline = Date.now() + ms;
 	while (Date.now() < deadline) {
-		if (existsSync(p)) return true;
+		if (segReady(s, n)) return true;
+		if (sessions.get(s.id) !== s) return false; // the session went away under us: nothing will write it
 		await new Promise((r) => setTimeout(r, 60));
 	}
-	return existsSync(p);
+	return segReady(s, n);
 }
 
 /** Bound the AHEAD buffer: freeze the encoder (SIGSTOP) once it's produced > HLS_AHEAD_SEG past the play head,

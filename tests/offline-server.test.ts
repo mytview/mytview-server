@@ -40,6 +40,14 @@ describe('offline: server contribution', () => {
 		expect(body.playback.hlsCopy).toBe(false);
 	});
 
+	it('the descriptor states the stream-copy revision a kept copy is stamped with', async () => {
+		const res = await detailRoute.GET({ params: { id: 'a1' }, locals: { user } } as never);
+		const body = await res.json();
+		// 2 = one part per keyframe + absolute timestamps (hls.ts HLS_COPY_REV). A client fetches a kept
+		// copy again when this number is higher than the one it stored (absent = 1).
+		expect(body.playback.hlsCopyRev).toBe(2);
+	});
+
 	it('the descriptor carries the source codec pair from the real probe (null halves when unprobeable)', async () => {
 		const res = await detailRoute.GET({ params: { id: 'a1' }, locals: { user } } as never);
 		const body = await res.json();

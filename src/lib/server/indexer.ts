@@ -33,6 +33,19 @@ import { warmImage } from './imagecache';
 import { resolveInMediaRoot } from './files';
 import { findSubtitles } from './subtitles';
 import { refreshSupportLinks } from './supportlinks';
+import { CAST_CAP, type StoredCredits } from './credits';
+
+/**
+ * Revision of what the PARSERS extract from a metadata file. Bump it when a parser starts reading
+ * something new from files that are already indexed, and say here which formats must be re-read.
+ * The scan compares it with the number stored in index.db (`PRAGMA user_version`) and, when the
+ * index is older, re-reads those files ONCE even though their mtime has not moved; then it stores
+ * the new number. Without this an upgrade leaves every existing title without the new field until
+ * its file happens to change, or until someone knows to ask for a full rescan.
+ *   1 (2026-12-23): movie `.nfo` files, for `videos.credits` (cast and crew).
+ * Shows need no entry for that: tvshow.nfo is re-read on every scan.
+ */
+export const INDEX_PARSE_REV = 1;
 
 const MEDIA_EXTS = ['.mp4', '.mkv', '.webm', '.m4v'];
 const THUMB_EXTS = ['.jpg', '.jpeg', '.png', '.webp'];
@@ -124,6 +137,7 @@ function buildVideoRow(
 		episode_number: null,
 		year: null,
 		poster_path: null,
+		credits: null,
 		title: asStr(info.title) ?? asStr(info.fulltitle) ?? path.parse(media).name,
 		description: asStr(info.description),
 		upload_date: asStr(info.upload_date),
@@ -155,7 +169,7 @@ function buildVideoRow(
 }
 
 const VIDEO_COLUMNS = [
-	'id', 'channel_id', 'season_number', 'episode_number', 'year', 'poster_path', 'title', 'description',
+	'id', 'channel_id', 'season_number', 'episode_number', 'year', 'poster_path', 'credits', 'title', 'description',
 	'upload_date', 'timestamp', 'duration', 'view_count', 'like_count', 'width',
 	'height', 'fps', 'vcodec', 'acodec', 'tags', 'chapters', 'webpage_url',
 	'video_path', 'thumb_path', 'info_path', 'mtime'
@@ -328,6 +342,9 @@ interface MovieMeta {
 	genres: string[];
 	/** Top-billed cast (≤5, by <order>) + director(s) — relatedness signals, not display data. */
 	people: string[];
+	/** Cast and crew for DISPLAY (credits.ts), null when the file lists none. Separate from `people`,
+	 *  which stays the short list the Related ranking was tuned on. */
+	credits: StoredCredits | null;
 	/** Kodi <set> collection name (franchise membership) — the strongest relatedness signal. */
 	setName: string | null;
 	runtimeMin: number | null; // <runtime> minutes — fallback when streamdetails has no duration
@@ -351,6 +368,97 @@ function movieActors(xml: string, cap = 5): string[] {
 	return named.slice(0, cap).map((a) => a.name);
 }
 
+// What a rating's `name` attribute means to a person. A SERVER decision so every client prints the
+// same word; an unknown source is shown as written.
+const RATING_SOURCES: Record<string, string> = {
+	imdb: 'IMDb',
+	themoviedb: 'TMDB',
+	tmdb: 'TMDB',
+	tvdb: 'TheTVDB',
+	thetvdb: 'TheTVDB',
+	trakt: 'Trakt',
+	metacritic: 'Metacritic',
+	tomatometerallcritics: 'Rotten Tomatoes',
+	rottentomatoes: 'Rotten Tomatoes'
+};
+const round1 = (n: number): number => Math.round(n * 10) / 10;
+
+/** The rating to show: the entry a `<ratings>` block marks default, else its first, else a bare
+ *  top-level `<rating>` (what tvshow.nfo files carry). Zero and non-numbers mean "no rating". */
+function parseRating(top: string): StoredCredits['rating'] {
+	const block = top.match(/<ratings>([\s\S]*?)<\/ratings>/i)?.[1];
+	if (block) {
+		const entries = [...block.matchAll(/<rating\b([^>]*)>([\s\S]*?)<\/rating>/gi)]
+			.map((m) => {
+				const attr = (n: string): string | null => m[1].match(new RegExp(`\\b${n}="([^"]*)"`, 'i'))?.[1] ?? null;
+				const source = attr('name');
+				return {
+					source: source ? (RATING_SOURCES[source.toLowerCase()] ?? source) : null,
+					max: Number(attr('max') ?? 10),
+					isDefault: attr('default') === 'true',
+					value: Number(xmlTag(m[2], 'value')),
+					votes: intOf(xmlTag(m[2], 'votes'))
+				};
+			})
+			.filter((e) => Number.isFinite(e.value) && e.value > 0 && Number.isFinite(e.max) && e.max > 0);
+		const pick = entries.find((e) => e.isDefault) ?? entries[0];
+		if (pick) return { value: round1(pick.value), max: pick.max, source: pick.source, votes: pick.votes };
+	}
+	const rest = top.replace(/<ratings>[\s\S]*?<\/ratings>/gi, '');
+	const plain = Number(xmlTag(rest, 'rating'));
+	return Number.isFinite(plain) && plain > 0
+		? { value: round1(plain), max: 10, source: null, votes: intOf(xmlTag(rest, 'votes')) }
+		: null;
+}
+
+/**
+ * Cast and crew from a movie's `.nfo` or a show's `tvshow.nfo` (credits.ts has the shape and the
+ * reasons). Cast is in billing order (`<order>`, else the order written) and capped; everything
+ * else is read from OUTSIDE the `<actor>` blocks, so a person's `<name>` or `<thumb>` can never be
+ * taken for a title-level tag. Null when the file lists none of it.
+ */
+export function parseCredits(xml: string, isShow: boolean): StoredCredits | null {
+	const actorRe = /<actor(?:\s[^>]*)?>([\s\S]*?)<\/actor>/gi;
+	const cast = [...xml.matchAll(actorRe)]
+		.map((m, i) => ({
+			name: xmlTag(m[1], 'name'),
+			role: xmlTag(m[1], 'role') || null,
+			thumb: xmlTag(m[1], 'thumb') || null,
+			order: intOf(xmlTag(m[1], 'order')) ?? i
+		}))
+		.filter((a): a is { name: string; role: string | null; thumb: string | null; order: number } => !!a.name)
+		.sort((a, b) => a.order - b.order)
+		.slice(0, CAST_CAP)
+		.map(({ name, role, thumb }) => ({ name, role, thumb }));
+	const top = xml.replace(actorRe, '');
+	const uniq = (list: string[]): string[] => [...new Set(list.map((s) => s.trim()).filter(Boolean))];
+	// "Rated PG-13" and "US:PG-13 / DE:12" are both in the wild: keep the first certificate, bare.
+	const certification =
+		(xmlTag(top, 'mpaa') ?? '')
+			.split('/')[0]
+			.replace(/^\s*rated\s+/i, '')
+			.replace(/^\s*[A-Za-z]{2}:/, '')
+			.trim() || null;
+	const credits: StoredCredits = {
+		cast,
+		directors: uniq(xmlTags(top, 'director')),
+		writers: uniq([...xmlTags(top, 'credits'), ...xmlTags(top, 'writer')]),
+		studios: uniq(xmlTags(top, 'studio')).slice(0, 3),
+		certification,
+		rating: parseRating(top),
+		status: isShow ? xmlTag(top, 'status') || null : null
+	};
+	const empty =
+		!cast.length &&
+		!credits.directors.length &&
+		!credits.writers.length &&
+		!credits.studios.length &&
+		!certification &&
+		!credits.rating &&
+		!credits.status;
+	return empty ? null : credits;
+}
+
 function parseMovieNfo(xml: string): MovieMeta {
 	const premiered = xmlTag(xml, 'premiered');
 	// <set> is either a block with an inner <name> (modern Kodi/Radarr) or bare text (older writers).
@@ -363,6 +471,7 @@ function parseMovieNfo(xml: string): MovieMeta {
 		plot: xmlTag(xml, 'plot') ?? xmlTag(xml, 'outline'),
 		genres: xmlTags(xml, 'genre'),
 		people: [...new Set([...movieActors(xml), ...xmlTags(xml, 'director')])],
+		credits: parseCredits(xml, false),
 		setName,
 		runtimeMin: intOf(xmlTag(xml, 'runtime')),
 		tmdbId: xmlUniqueId(xml, 'tmdb'),
@@ -477,6 +586,7 @@ function buildMovieRow(
 		episode_number: null,
 		year: meta?.year ?? fname.year,
 		poster_path: art.poster ? rel(art.poster) : null,
+		credits: meta?.credits ? JSON.stringify(meta.credits) : null,
 		title: meta?.title ?? fname.title ?? path.parse(media).name,
 		description: meta?.plot ?? null,
 		upload_date: meta?.premiered ? meta.premiered.replace(/-/g, '') : null,
@@ -544,6 +654,7 @@ function buildEpisodeRow(
 		episode_number: episode,
 		year: null,
 		poster_path: null,
+		credits: null, // an episode shows its SHOW's cast (credits.ts videoCredits)
 		title,
 		description: meta?.plot ?? null,
 		upload_date: aired ? aired.replace(/-/g, '') : null,
@@ -599,6 +710,9 @@ interface ScanCtx {
 	stubChannel: Database.Statement;
 	enrichChannel: Database.Statement;
 	setChannelDescription: Database.Statement; // channel-level description, set whenever one is found (not only on enrich)
+	setChannelCredits: Database.Statement; // a show's cast and crew (tvshow.nfo), written when it differs, cleared when gone
+	/** Re-read movie metadata files even when unchanged: the index predates INDEX_PARSE_REV. */
+	reparseMovies: boolean;
 	wasSeenBefore: Database.Statement; // durable state.channels_seen probe — "is this channel new?"
 	markSeen: Database.Statement; // record a channel id in state.channels_seen (INSERT OR IGNORE)
 	markVideoSeen: Database.Statement; // durable dateAdded: INSERT OR IGNORE into state.videos_seen (seed = file mtime)
@@ -684,6 +798,13 @@ export async function scan(full = false): Promise<ScanStats> {
 		'UPDATE channels SET description = @d WHERE id = @id AND (description IS NULL OR description != @d)'
 	);
 
+	// A show's cast and crew: tvshow.nfo is read on every scan anyway, so this follows the file,
+	// including its removal (`IS NOT` so NULL compares as a value).
+	const setChannelCredits = database.prepare('UPDATE channels SET credits = @c WHERE id = @id AND credits IS NOT @c');
+	// An index written by older parsers gets ONE re-read of the files named at INDEX_PARSE_REV.
+	const storedRev = Number(database.pragma('user_version', { simple: true }) ?? 0);
+	const reparseMovies = storedRev < INDEX_PARSE_REV;
+
 	// LOCAL rows only (peer_id IS NULL) — mirrored federation rows are sync-owned: they must never
 	// feed the incremental-skip map, the prune, or the safety valve (fedsync.ts prunes per-peer).
 	const existing = new Map<string, { id: string; mtime: number }>();
@@ -733,6 +854,8 @@ export async function scan(full = false): Promise<ScanStats> {
 		stubChannel,
 		enrichChannel,
 		setChannelDescription,
+		setChannelCredits,
+		reparseMovies,
 		wasSeenBefore,
 		markSeen,
 		markVideoSeen,
@@ -760,6 +883,9 @@ export async function scan(full = false): Promise<ScanStats> {
 		`[mytview] scan: started${full ? ' (full)' : ''} — ${libs.length} librar${libs.length === 1 ? 'y' : 'ies'}` +
 			(ordered.length ? ` [${ordered.map((l) => l.name).join(', ')}]` : ' (nothing to index)')
 	);
+	if (reparseMovies && existing.size > 0 && libs.some((l) => l.format === 'movies')) {
+		console.log('[mytview] scan: reading movie metadata files again, once, for fields added by this version');
+	}
 	for (const lib of ordered) {
 		_progress = { library: lib.name, videos: seenVideos.size, indexed: counters.indexed };
 		const before = seenVideos.size;
@@ -832,6 +958,9 @@ export async function scan(full = false): Promise<ScanStats> {
 	// the recurrence threshold is a channel-level fact an incremental scan can't maintain per video.
 	await refreshSupportLinks(database);
 	await syncSubtitles(database);
+	// Only now, after a walk that completed: the early returns above (dead mount) and a thrown error
+	// leave the old number in place, so the re-read is simply tried again by the next scan.
+	if (reparseMovies) database.pragma(`user_version = ${INDEX_PARSE_REV}`);
 	gcShares(); // drop expired share links
 
 	return {
@@ -1126,6 +1255,8 @@ async function indexSeries(lib: Library, ctx: ScanCtx): Promise<void> {
 		// tvshow.nfo (optional) gives the display name + the show's <genre> list; else the folder name.
 		let name = showName;
 		let showGenres: string | null = null;
+		let showPlot: string | null = null;
+		let showCredits: StoredCredits | null = null;
 		const showNfo = path.join(showDir, 'tvshow.nfo');
 		if (await isFile(showNfo)) {
 			try {
@@ -1135,6 +1266,8 @@ async function indexSeries(lib: Library, ctx: ScanCtx): Promise<void> {
 				// episodes, which would flood /tag pages with every episode of every drama.
 				const g = xmlTags(xml, 'genre');
 				showGenres = g.length ? JSON.stringify(g) : null;
+				showPlot = xmlTag(xml, 'plot')?.trim() || null;
+				showCredits = parseCredits(xml, true);
 			} catch {
 				/* keep folder name */
 			}
@@ -1157,6 +1290,10 @@ async function indexSeries(lib: Library, ctx: ScanCtx): Promise<void> {
 		ctx.stubChannel.run({ id: seriesId, kind: 'series', lib: lib.id, poster: posterRel, fanart: fanartRel, genres: showGenres });
 		ctx.markSeen.run(seriesId, Date.now());
 		if (isNew) applyNewChannelDefault(seriesId, lib.newPrivate);
+		// The show's own plot and its cast and crew, straight from tvshow.nfo. Until 2026-12-23 a real
+		// show had neither: `description` was only ever written on the creator-channel path.
+		if (showPlot) ctx.setChannelDescription.run({ id: seriesId, d: showPlot });
+		ctx.setChannelCredits.run({ id: seriesId, c: showCredits ? JSON.stringify(showCredits) : null });
 
 		let foundAny = false;
 		let batch: Row[] = [];
@@ -1264,7 +1401,7 @@ async function indexMovies(lib: Library, ctx: ScanCtx): Promise<void> {
 		}
 		const relSidecar = rel(sidecar);
 		const cached = ctx.existing.get(relSidecar);
-		if (!ctx.full && cached && cached.mtime === mtime) {
+		if (!ctx.full && !ctx.reparseMovies && cached && cached.mtime === mtime) {
 			ctx.seenVideos.add(cached.id);
 			foundAny = true;
 		} else {

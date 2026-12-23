@@ -2,8 +2,11 @@ import { error, json } from '@sveltejs/kit';
 import { getVideo, directPlayMap, needsCompat, isMatroska } from '$lib/server/queries';
 import { canSeeChannel } from '$lib/server/visibility';
 import { getWatch, watchedAtSeconds, resumePosition } from '$lib/server/watch';
+import { playDuration } from '$lib/server/playduration';
+import { shareable } from '$lib/server/share';
+import { videoCredits } from '$lib/server/credits';
 import { signedPath, signedHlsIndex } from '$lib/server/mediaToken';
-import { hlsEnabled, copyEligible, sourceCodecs } from '$lib/server/hls';
+import { hlsEnabled, copyEligible, sourceCodecs, HLS_COPY_REV } from '$lib/server/hls';
 import { fedPlaybackUrls, FedError } from '$lib/server/fedclient';
 import { fedIdParts, linkByPrefix } from '$lib/server/federation';
 import { runFedSync } from '$lib/server/fedsync';
@@ -71,6 +74,11 @@ export const GET: RequestHandler = async ({ params, locals }) => {
 		 *  probe, memoised with the session's) — the client appends `&mode=copy&copyv=h264,hevc&fmt=fmp4` and counts
 		 *  it against the copy pool, not the encoder pool. false = an encode (or HLS off). */
 		hlsCopy: boolean;
+		/** The revision of this server's stream-copy output (contract §Offline). A client stores it with
+		 *  every copy it keeps that was made with `mode=copy`, and fetches the copy AGAIN when the
+		 *  server's number is higher than the stored one (absent = 1): copies from before revision 2
+		 *  can end at 60 to 80% of the film. null when HLS is off. */
+		hlsCopyRev: number | null;
 		/** SERVER TRUTH (contract §Offline, added 0.4.9): the source's real codec pair from the memoised
 		 *  probe — what a client about to keep the ORIGINAL file offline checks against its own decoders
 		 *  (a phone without an E-AC-3 decoder must take the HLS copy, or the copy is silent). null when
@@ -102,6 +110,7 @@ export const GET: RequestHandler = async ({ params, locals }) => {
 		preferHls: hlsEnabled() && prefersHlsForTextStreams(tracks.filter((t) => t.streamIndex != null).length),
 		// H.264 OR HEVC: with fMP4 segments (`fmt=fmp4`) Apple takes both untouched.
 		hlsCopy: hlsEnabled() && video.peer_id == null && (await copyEligible(video.id, new Set(['h264', 'hevc']))),
+		hlsCopyRev: hlsEnabled() ? HLS_COPY_REV : null,
 		sourceCodecs: hlsEnabled() && video.peer_id == null ? await sourceCodecs(video.id) : null,
 		audioTracks: audio,
 		subtitles: tracks.map((t, i) => ({
@@ -139,9 +148,13 @@ export const GET: RequestHandler = async ({ params, locals }) => {
 	}
 
 	const watch = getWatch(locals.user.id, video.id);
+	// The FILE's real length, not the catalog's (playduration.ts): it is what the player will reach,
+	// so it is what `duration`, the watched threshold and the resume gate are all built on.
+	const duration = await playDuration(video);
 	// Server-owned watch decisions so every client seeks/marks identically (see watch.ts).
 	return json({
 		...video, // includes channel_kind — 'movies' tells clients NOT to autoplay-chain (contract §Movies)
+		duration,
 		directPlay,
 		isVertical,
 		// Movies only — the signed 2:3 poster for the detail screen (thumb/playback.poster stay the
@@ -151,9 +164,17 @@ export const GET: RequestHandler = async ({ params, locals }) => {
 		// should START on the fallback (compat/HLS) instead of eating a guaranteed decode failure + stall on
 		// every episode. Factual signal (⇔ isVertical); other clients (ExoPlayer/Tizen play .mkv) ignore it.
 		isMkv: isMatroska(video.id),
+		// SERVER DECISION (contract §Shares): this viewer may create a public share link for this video
+		// through POST /api/v1/shares. false for a federated video (its file is the peer's). A client
+		// shows its Share control only on `true`; absent = a server without the endpoint.
+		canShare: shareable(video.id),
+		// Cast and crew from the library's own metadata (contract §Credits): a movie's own, an
+		// episode's SHOW's, null for a creator video or a title whose metadata lists none. Photo
+		// addresses are signed paths on this server, or null (the client draws initials).
+		credits: videoCredits(video),
 		playback,
 		watch,
-		watchedAt: watchedAtSeconds(video.duration),
-		resumePosition: resumePosition(watch, video.duration)
+		watchedAt: watchedAtSeconds(duration),
+		resumePosition: resumePosition(watch, duration)
 	});
 };

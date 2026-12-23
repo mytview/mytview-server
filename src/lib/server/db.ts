@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS channels (
     video_count    INTEGER NOT NULL DEFAULT 0,
     genres         TEXT,                              -- JSON array: series (tvshow.nfo) + the movies channel (aggregate); NULL for ytdl channels
     support_links  TEXT,                              -- JSON [{platform,label,url}]: creator tip-jar/membership pages inferred from descriptions (supportlinks.ts); NULL = none promoted
-    description    TEXT                               -- the channel's OWN description when the library carries one (a channel-level metafile or tvshow.nfo <plot>); NULL otherwise
+    description    TEXT,                              -- the channel's OWN description when the library carries one (a channel-level metafile or tvshow.nfo <plot>); NULL otherwise
+    credits        TEXT                               -- series only: JSON StoredCredits from tvshow.nfo (credits.ts); NULL = none
 );
 
 CREATE TABLE IF NOT EXISTS videos (
@@ -33,6 +34,7 @@ CREATE TABLE IF NOT EXISTS videos (
     episode_number INTEGER,                            -- series only; NULL for channel videos
     year         INTEGER,                              -- movies only; release year for display + sort
     poster_path  TEXT,                                 -- movies only; per-VIDEO 2:3 poster (thumb_path carries the 16:9 card art)
+    credits      TEXT,                                 -- movies only: JSON StoredCredits from the movie's .nfo (credits.ts); NULL = none
     title        TEXT NOT NULL,
     description  TEXT,
     upload_date  TEXT,
@@ -119,6 +121,11 @@ export function db(): Database.Database {
 	ensureColumn(d, 'channels', 'genres', 'TEXT');
 	ensureColumn(d, 'channels', 'support_links', 'TEXT'); // filled by the first scan after upgrade (supportlinks.ts)
 	ensureColumn(d, 'channels', 'description', 'TEXT'); // channel-level description (indexer channelMetaDescription / tvshow.nfo plot)
+	// Cast and crew (credits.ts). A show's is re-read from tvshow.nfo on every scan; a movie's is
+	// parsed with its .nfo, so an index from before this column fills in on ONE re-read of the
+	// movie metadata, which the scan runs by itself (INDEX_PARSE_REV in indexer.ts).
+	ensureColumn(d, 'videos', 'credits', 'TEXT');
+	ensureColumn(d, 'channels', 'credits', 'TEXT');
 	// Federation: NULL = local (scan-owned) row; a 12-hex peer prefix = mirrored from that peer
 	// (sync-owned — the scan's prune/existing/hasRows all filter peer_id IS NULL, and fedsync.ts
 	// prunes per-prefix). See docs/federation-design.md §7.

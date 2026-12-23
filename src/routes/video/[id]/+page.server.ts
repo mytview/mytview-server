@@ -9,6 +9,8 @@ import {
 import { resolveTracks, audioTracksFor } from '$lib/server/subsembed';
 import { canSeeChannel } from '$lib/server/visibility';
 import { getWatch, watchedAtSeconds, resumePosition } from '$lib/server/watch';
+import { playDuration } from '$lib/server/playduration';
+import { videoCredits } from '$lib/server/credits';
 import { hlsEnabled } from '$lib/server/hls';
 import { getUserPrefs, DEFAULT_PREFS } from '$lib/server/prefs';
 import { fedPlaybackUrls } from '$lib/server/fedclient';
@@ -69,9 +71,14 @@ export const load: PageServerLoad = async ({ params, locals }) => {
 	// Sidecars + container tracks, resolved now (see subsembed.ts — a header read, memoised).
 	const tracks = remote ? [] : await resolveTracks(video.id);
 	const audio = remote ? [] : await audioTracksFor(video.id);
+	// The FILE's real length, not the catalog's (playduration.ts): what the page shows as the video's
+	// length and what the watched threshold and the resume gate are built on.
+	const duration = await playDuration(video);
 
 	return {
-		video,
+		video: { ...video, duration },
+		// Cast and crew (credits.ts): the movie's own, an episode's show's, null otherwise.
+		credits: videoCredits(video),
 		// The creator's support links (channel-level; supportlinks.ts) — rendered under the channel line.
 		supportLinks: channelSupportLinks(video.channel_id),
 		watch,
@@ -94,8 +101,8 @@ export const load: PageServerLoad = async ({ params, locals }) => {
 				})),
 		remote,
 		peerUnavailable,
-		watchedAt: watchedAtSeconds(video.duration),
-		resumePosition: resumePosition(watch, video.duration),
+		watchedAt: watchedAtSeconds(duration),
+		resumePosition: resumePosition(watch, duration),
 		prefs: locals.user ? getUserPrefs(locals.user.id) : { ...DEFAULT_PREFS, browse: {} }
 	};
 };

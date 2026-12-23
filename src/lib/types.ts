@@ -9,6 +9,39 @@ export interface SupportLink {
 	url: string;
 }
 
+/** One person in a title's cast. `imageUrl` is a signed, relative address on THIS server (the
+ *  server fetched and keeps the photo; clients never contact an image host), or null when there is
+ *  no photo: the owner turned photos off, the metadata names none, or it could not be fetched.
+ *  Clients draw the person's initials then. */
+export interface CastMember {
+	name: string;
+	role: string | null;
+	imageUrl: string | null;
+}
+
+/** Cast and crew of a movie or a show, read from the library's own metadata files (server
+ *  credits.ts; contract §Credits). Lists are in the order to render; empty when unknown. */
+export interface Credits {
+	cast: CastMember[];
+	directors: string[];
+	writers: string[];
+	studios: string[];
+	/** Age certification as the metadata states it ("PG-13", "TV-MA", "16+"). */
+	certification: string | null;
+	rating: { value: number; max: number; source: string | null; votes: number | null } | null;
+	/** Shows only: "Ended" / "Continuing". */
+	status: string | null;
+}
+
+/** What one person did on one title (server credits.ts `creditFor`; contract §Credits "People"). */
+export type PersonJob = 'cast' | 'director' | 'writer';
+export interface PersonCredit {
+	/** The part played, when they are in the cast and the file names it. */
+	role: string | null;
+	/** In this order, each at most once. */
+	jobs: PersonJob[];
+}
+
 export interface ChannelSummary {
 	id: string;
 	name: string;
@@ -40,6 +73,8 @@ export interface ChannelSummary {
 	/** The channel's own description when the library carries one (a channel-level metafile or the show
 	 *  NFO's plot); null otherwise. Only getChannel (SELECT *) returns it. */
 	description?: string | null;
+	/** Series only, from getChannel: the show's cast and crew, or null when its metadata lists none. */
+	credits?: Credits | null;
 }
 
 export interface VideoSummary {
@@ -113,4 +148,15 @@ export interface VideoDetail {
 export interface ChannelDetail {
 	channel: ChannelSummary;
 	videos: VideoSummary[];
+}
+
+/** Everything in the library one person is credited on (server queries.ts `personTitles`):
+ *  movies newest first, shows by name, each with what they did there. */
+export interface PersonTitles {
+	/** The name as the library spells it. */
+	name: string;
+	/** A photo of theirs, served by this server (null: none, or cast photos are off). */
+	imageUrl: string | null;
+	movies: (VideoSummary & { credit: PersonCredit })[];
+	shows: (ChannelSummary & { credit: PersonCredit })[];
 }

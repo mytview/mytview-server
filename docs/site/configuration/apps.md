@@ -15,7 +15,9 @@ lacks simply does not show.
 - **Offline downloads** on iPhone and iPad (Android following): a download is either the original
   file or a live remux in the format the device plays, kept only on the device; the server never
   records what a device holds, and downloads are paced so they never crowd out someone watching.
-  Following a show keeps the next unwatched episodes on the device.
+  Following a show keeps the next unwatched episodes on the device. If a copy turns out to be
+  incomplete, the app notices when playback runs out before the end: it carries on from the server
+  when that is reachable, does not mark the video watched, and downloads the copy again by itself.
 - **Settings** in the apps hold the per-person autoplay and still-watching preferences, which the web
   player also honours.
 - **Pricing:** a first install gets a 14-day trial and then a one-time unlock per store (one purchase

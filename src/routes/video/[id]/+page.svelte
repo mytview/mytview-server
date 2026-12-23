@@ -5,7 +5,8 @@
 	import RelatedVideos from '$lib/components/RelatedVideos.svelte';
 	import ShareDialog from '$lib/components/ShareDialog.svelte';
 	import SupportLinks from '$lib/components/SupportLinks.svelte';
-	import { fmtDuration, fmtViews, fmtDate, relDate, fmtEpisode } from '$lib/format';
+	import CastAndCrew from '$lib/components/CastAndCrew.svelte';
+	import { fmtDuration, fmtViews, fmtDate, relDate, fmtEpisode, fmtRating } from '$lib/format';
 	import { copyText } from '$lib/copy';
 	import type { PageData } from './$types';
 
@@ -24,6 +25,8 @@
 	// Which episode this is. The title alone ("Chip Off the Old Butch") never says, so the label sits
 	// beside the show's name under the title, in the Metadata panel, and in the browser tab.
 	const epLabel = $derived(fmtEpisode(v.season_number, v.episode_number));
+	// Cast and crew from the library's metadata: the movie's own, or for an episode its show's.
+	const credits = $derived(data.credits);
 
 	// Theater mode: the player takes the full browser width and the page stays a page. This component
 	// owns the flag because the layout change is its own (lifting the width cap, moving the rail under
@@ -167,6 +170,12 @@
 					<span class="text-faint">·</span><span>{fmtViews(v.like_count)} likes</span>
 				{/if}
 			{/if}
+			{#if credits?.certification}
+				<span class="text-faint">·</span>
+				<span class="rounded border border-line px-1.5 py-px text-[11px]" title="Age rating"
+					>{credits.certification}</span
+				>
+			{/if}
 		</div>
 		{#if data.supportLinks.length}
 			<div class="mt-2"><SupportLinks links={data.supportLinks} /></div>
@@ -185,7 +194,8 @@
 		{/if}
 
 		<div class="mt-4 flex flex-wrap items-center gap-2">
-			<ShareDialog videoId={v.id} />
+			<!-- A share link serves this server's own file; a federated video's file is the peer's. -->
+			{#if !data.remote}<ShareDialog videoId={v.id} />{/if}
 			{#if v.webpage_url}
 				<button
 					onclick={shareSource}
@@ -232,6 +242,10 @@
 				{/if}
 			</div>
 		{/if}
+
+		{#if credits?.cast.length}
+			<div class="mt-6"><CastAndCrew {credits} /></div>
+		{/if}
 	</div>
 
 	<div class="vp-side flex flex-col gap-4">
@@ -262,6 +276,26 @@
 				v.season_number == null ? '' : v.season_number === 0 ? 'Specials' : String(v.season_number)
 			)}
 			{@render spec('Episode', v.episode_number != null ? String(v.episode_number) : '')}
+			{#snippet crew(k: string, names: string[])}
+				{#if names.length}
+					<div
+						class="grid grid-cols-[96px_1fr] gap-2.5 border-b border-line-soft px-3.5 py-2 font-mono text-xs last:border-b-0"
+					>
+						<span class="text-faint">{names.length === 1 ? k : `${k}s`}</span>
+						<span class="break-words">
+							{#each names as name, n (n)}{n ? ', ' : ''}<a
+									href="/person/{encodeURIComponent(name)}"
+									class="hover:text-primary hover:underline">{name}</a
+								>{/each}
+						</span>
+					</div>
+				{/if}
+			{/snippet}
+			{@render crew('Director', credits?.directors ?? [])}
+			{@render crew('Writer', credits?.writers ?? [])}
+			{@render spec(credits?.studios.length === 1 ? 'Studio' : 'Studios', credits?.studios.join(', ') ?? '')}
+			{@render spec('Rated', credits?.certification ?? '')}
+			{@render spec('Rating', fmtRating(credits?.rating))}
 			{@render spec('Published', published)}
 			{@render spec('Duration', fmtDuration(v.duration))}
 			{@render spec('Views', v.view_count != null ? v.view_count.toLocaleString() : '')}

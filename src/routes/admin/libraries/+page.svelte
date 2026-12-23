@@ -365,3 +365,37 @@
 		{/if}
 	</div>
 </form>
+
+<!-- Cast photos: the one thing the server fetches from outside for a library (credits.ts). Saves on
+     change; no scan needed, the switch acts on the next page someone opens. -->
+<form
+	method="POST"
+	action="?/castImages"
+	use:enhance={() =>
+		async ({ update }) => {
+			await update({ reset: false });
+		}}
+	class="mt-6 rounded border border-line p-4"
+>
+	<h2 class="mb-1 text-sm font-semibold text-base-content">Cast photos</h2>
+	<p class="mb-3 text-xs text-muted">
+		Movies and shows list their cast from the metadata files in your library. Those files name each
+		person's photo by its address on an image host. With this on, the server fetches a photo the first
+		time someone opens the title, keeps it, and serves it itself, so the apps and the browser only ever
+		talk to this server. With it off the server fetches nothing and people are shown by their initials.
+	</p>
+	<label class="flex items-center gap-2 text-sm text-base-content">
+		<input
+			type="checkbox"
+			name="enabled"
+			checked={data.castImages}
+			class="accent-primary"
+			onchange={(e) => e.currentTarget.form?.requestSubmit()}
+		/>
+		Fetch cast photos from the image hosts named in my metadata
+	</label>
+	<p class="mt-2 font-mono text-[11px] text-muted">
+		Only these hosts are contacted, over https: {data.castImageHosts.join(', ')}.
+		{#if form?.castSaved}<span class="text-primary">Saved.</span>{/if}
+	</p>
+</form>
