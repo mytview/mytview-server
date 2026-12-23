@@ -130,6 +130,11 @@ system's temporary folder and are fetched again after a restart clears it.
 - To force a complete re-parse after a metadata change, stop the server, delete `index.db*` in
   `/data` (never `state.db`), and start it again. Owner choices about visibility survive that,
   because "have I seen this channel before" is kept in the durable database.
+- **The same title twice.** When two files carry the same id (a video copied into a second channel
+  folder, a movie kept in two folders), one copy is used: the one whose path sorts first, the same
+  on every scan. The other is ignored and named once in the server log (`is in the library twice`);
+  it takes over by itself if the first is deleted. A folder that holds nothing but such copies is
+  not listed. Two *different* episodes whose `.nfo` files state the same id are both listed.
 - Programmatic: `POST /api/scan` with a session cookie or a bearer token; `?full=1` is owner-only.
 
 **Virtual libraries** have no folder: they are created from the Federation page to hold content

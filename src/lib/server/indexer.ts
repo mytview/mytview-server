@@ -60,6 +60,24 @@ const rel = (p: string): string => path.relative(MEDIA_ROOT, p);
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 const fsp = fs.promises;
 
+/**
+ * Copies set aside as DUPLICATES: another file with the same content id owns the row (the rule is
+ * at `claim` in scan()). Keyed by the metadata file's path and kept between scans, so a duplicate
+ * is not opened again every five minutes. In memory only: after a restart each is read once more.
+ */
+const shadowedCopies = new Map<string, { id: string; mtime: number }>();
+
+/** Does path `a` sort before path `b`, folder by folder, the way a sorted file listing shows them
+ *  ("Sintel (2010)" before "Sintel (2010) 4K"; as one string the space would sort before the slash). */
+function pathSortsFirst(a: string, b: string): boolean {
+	const as = a.split(path.sep);
+	const bs = b.split(path.sep);
+	for (let i = 0; i < Math.min(as.length, bs.length); i++) {
+		if (as[i] !== bs[i]) return as[i] < bs[i];
+	}
+	return as.length < bs.length;
+}
+
 async function isFile(p: string): Promise<boolean> {
 	try {
 		return (await fsp.stat(p)).isFile();
@@ -310,6 +328,14 @@ function parseEpisodeFilename(base: string): { season: number | null; episode: n
 function airedToTs(aired: string | null): number | null {
 	const m = aired?.match(/^(\d{4})-(\d{2})-(\d{2})/);
 	return m ? Math.trunc(Date.UTC(+m[1], +m[2] - 1, +m[3]) / 1000) : null;
+}
+
+/** Is the file named by `fname` a different episode from the one at `holderPath`? Decided by the
+ *  season and episode numbers in the two file names; unknown numbers count as the same episode. */
+function isAnotherEpisode(holderPath: string, fname: { season: number | null; episode: number | null }): boolean {
+	const h = parseEpisodeFilename(path.parse(holderPath).name);
+	if (h.season == null || h.episode == null || fname.season == null || fname.episode == null) return false;
+	return h.season !== fname.season || h.episode !== fname.episode;
 }
 
 /** Stable, URL-safe fallback id for an episode/movie with no provider uniqueid — keyed off its path. */
@@ -704,6 +730,13 @@ export interface ScanProgress {
 interface ScanCtx {
 	full: boolean;
 	existing: Map<string, { id: string; mtime: number }>;
+	/** May the copy whose metadata file is `relInfo` write the row for content id `id`? Answers
+	 *  null when it may, else the path of the copy that owns the id (this one must not write it). */
+	claim: (id: string, relInfo: string) => Promise<string | null>;
+	/** Record `relInfo` as a duplicate of `holder` (logged once; not opened again while unchanged). */
+	setAside: (id: string, relInfo: string, mtime: number, holder: string) => void;
+	/** Was this unchanged file set aside as a duplicate by an earlier scan, and is that still so? */
+	shadowed: (relInfo: string, mtime: number) => Promise<boolean>;
 	seenVideos: Set<string>;
 	seenChannels: Set<string>;
 	upsertBatch: (rows: Row[]) => void;
@@ -816,6 +849,46 @@ export async function scan(full = false): Promise<ScanStats> {
 		existing.set(r.info_path, { id: r.id, mtime: r.mtime });
 	}
 
+	// THE SAME CONTENT ID IN TWO PLACES (a film copied into a second channel folder, a movie kept in
+	// two folders or two libraries). A row is keyed by the id, so only one copy can own it. The rule:
+	// THE COPY WHOSE METADATA PATH SORTS FIRST (folder by folder) OWNS THE ID, while that file exists. It
+	// depends on the disk alone, so it is the same on every scan and after an index rebuild.
+	// Before this rule the last copy PARSED won, and since unchanged files are skipped by PATH while
+	// the row keeps only its owner's path, the other copy looked new on every scan and took the row:
+	// the owner's demo films moved between two channels every five minutes (found 2026-12-23).
+	// tests/duplicate-ids.test.ts.
+	const ownerPath = new Map<string, string>();
+	for (const [infoPath, r] of existing) ownerPath.set(r.id, infoPath);
+	const presence = new Map<string, Promise<boolean>>();
+	const present = (relPath: string): Promise<boolean> => {
+		let p = presence.get(relPath);
+		if (!p) presence.set(relPath, (p = isFile(path.join(MEDIA_ROOT, relPath))));
+		return p;
+	};
+	const claim = async (id: string, relInfo: string): Promise<string | null> => {
+		const holder = ownerPath.get(id);
+		if (holder === undefined || holder === relInfo || pathSortsFirst(relInfo, holder) || !(await present(holder))) {
+			ownerPath.set(id, relInfo);
+			shadowedCopies.delete(relInfo);
+			return null;
+		}
+		return holder;
+	};
+	const setAside = (id: string, relInfo: string, mtime: number, holder: string): void => {
+		if (!shadowedCopies.has(relInfo)) {
+			console.log(`[mytview] scan: "${id}" is in the library twice: using ${holder}, ignoring ${relInfo}`);
+		}
+		shadowedCopies.set(relInfo, { id, mtime });
+	};
+	const shadowed = async (relInfo: string, mtime: number): Promise<boolean> => {
+		const s = shadowedCopies.get(relInfo);
+		if (!s || s.mtime !== mtime) return false; // unknown, or edited since: read it (its id may differ now)
+		const holder = ownerPath.get(s.id);
+		if (holder !== undefined && holder !== relInfo && pathSortsFirst(holder, relInfo) && (await present(holder))) return true;
+		shadowedCopies.delete(relInfo);
+		return false;
+	};
+
 	// "Is this channel NEW?" is answered from DURABLE state.channels_seen, never from this disposable
 	// index: deleting index.db is a documented-safe op, and if the check read the index a rebuild would
 	// make every channel "new" again and re-apply the library visibility default over choices the owner
@@ -848,6 +921,9 @@ export async function scan(full = false): Promise<ScanStats> {
 	const ctx: ScanCtx = {
 		full,
 		existing,
+		claim,
+		setAside,
+		shadowed,
 		seenVideos,
 		seenChannels,
 		upsertBatch,
@@ -1167,6 +1243,8 @@ async function indexChannelDir(
 		if (!ctx.full && cached && cached.mtime === mtime) {
 			ctx.seenVideos.add(cached.id);
 			foundAny = true;
+		} else if (!ctx.full && (await ctx.shadowed(relInfo, mtime))) {
+			// A duplicate of a video another folder owns: nothing of this channel's (see `claim`).
 		} else {
 			const base = path.basename(infoPath).slice(0, -INFO_SUFFIX.length);
 			const parent = path.dirname(infoPath);
@@ -1178,9 +1256,11 @@ async function indexChannelDir(
 				} catch {
 					info = null;
 				}
-				if (info) {
+				const vidId = info ? String(info.id ?? base) : '';
+				const holder = info ? await ctx.claim(vidId, relInfo) : null;
+				if (holder) ctx.setAside(vidId, relInfo, mtime, holder);
+				if (info && !holder) {
 					const thumb = await findThumb(parent, base, path.basename(media));
-					const vidId = String(info.id ?? base);
 					batch.push(buildVideoRow(info, vidId, cid, media, thumb, infoPath, mtime));
 					ctx.seenVideos.add(vidId);
 					ctx.indexedIds.add(vidId);
@@ -1316,6 +1396,8 @@ async function indexSeries(lib: Library, ctx: ScanCtx): Promise<void> {
 			if (!ctx.full && cached && cached.mtime === mtime) {
 				ctx.seenVideos.add(cached.id);
 				foundAny = true;
+			} else if (!ctx.full && (await ctx.shadowed(relSidecar, mtime))) {
+				// A duplicate of an episode another folder owns (see `claim`).
 			} else {
 				let meta: EpisodeMeta | null = null;
 				if (hasNfo) {
@@ -1326,13 +1408,25 @@ async function indexSeries(lib: Library, ctx: ScanCtx): Promise<void> {
 					}
 				}
 				const fname = parseEpisodeFilename(base);
-				const thumb = await findThumb(parent, base, path.basename(media));
-				const id = meta?.tvdbId ? 'tvdb-' + meta.tvdbId : pathId(rel(media));
-				batch.push(buildEpisodeRow(meta, fname, id, seriesId, media, thumb, sidecar, mtime));
-				ctx.seenVideos.add(id);
-				ctx.indexedIds.add(id);
-				ctx.counters.indexed++;
-				foundAny = true;
+				let id = meta?.tvdbId ? 'tvdb-' + meta.tvdbId : pathId(rel(media));
+				let holder = await ctx.claim(id, relSidecar);
+				if (holder && meta?.tvdbId && isAnotherEpisode(holder, fname)) {
+					// Two DIFFERENT episodes whose metadata carries one id (the owner's library has
+					// neighbouring episodes like that). Both are real, so this one is listed under an
+					// id made from its own file instead of standing aside as a copy.
+					id = pathId(rel(media));
+					holder = await ctx.claim(id, relSidecar);
+				}
+				if (holder) {
+					ctx.setAside(id, relSidecar, mtime, holder);
+				} else {
+					const thumb = await findThumb(parent, base, path.basename(media));
+					batch.push(buildEpisodeRow(meta, fname, id, seriesId, media, thumb, sidecar, mtime));
+					ctx.seenVideos.add(id);
+					ctx.indexedIds.add(id);
+					ctx.counters.indexed++;
+					foundAny = true;
+				}
 			}
 			if (++ctx.counters.processed % BATCH === 0) {
 				if (batch.length) {
@@ -1404,6 +1498,8 @@ async function indexMovies(lib: Library, ctx: ScanCtx): Promise<void> {
 		if (!ctx.full && !ctx.reparseMovies && cached && cached.mtime === mtime) {
 			ctx.seenVideos.add(cached.id);
 			foundAny = true;
+		} else if (!ctx.full && !ctx.reparseMovies && (await ctx.shadowed(relSidecar, mtime))) {
+			// A second copy of a movie another folder owns (see `claim`).
 		} else {
 			let meta: MovieMeta | null = null;
 			if (nfoPath) {
@@ -1413,22 +1509,27 @@ async function indexMovies(lib: Library, ctx: ScanCtx): Promise<void> {
 					meta = null;
 				}
 			}
-			const fname = parseMovieFilename(base);
-			const art = await movieArt(dir, base, genericArtOk);
 			const id = meta?.tmdbId
 				? 'tmdb-' + meta.tmdbId
 				: meta?.imdbId
 					? 'imdb-' + meta.imdbId
 					: pathId(rel(media));
-			// Durable dateAdded: record on first sight (seed = the media file's mtime — best backfill
-			// estimate), then always read the FROZEN value back for the feed/"added" ordering.
-			ctx.markVideoSeen.run(id, Math.trunc(mediaMtimeS * 1000));
-			const addedSec = ((ctx.getVideoSeen.get(id) as { t: number } | undefined)?.t ?? mediaMtimeS * 1000) / 1000;
-			batch.push(buildMovieRow(meta, fname, id, chanId, media, addedSec, art, sidecar, mtime));
-			ctx.seenVideos.add(id);
-			ctx.indexedIds.add(id);
-			ctx.counters.indexed++;
-			foundAny = true;
+			const holder = await ctx.claim(id, relSidecar);
+			if (holder) {
+				ctx.setAside(id, relSidecar, mtime, holder);
+			} else {
+				const fname = parseMovieFilename(base);
+				const art = await movieArt(dir, base, genericArtOk);
+				// Durable dateAdded: record on first sight (seed = the media file's mtime — best backfill
+				// estimate), then always read the FROZEN value back for the feed/"added" ordering.
+				ctx.markVideoSeen.run(id, Math.trunc(mediaMtimeS * 1000));
+				const addedSec = ((ctx.getVideoSeen.get(id) as { t: number } | undefined)?.t ?? mediaMtimeS * 1000) / 1000;
+				batch.push(buildMovieRow(meta, fname, id, chanId, media, addedSec, art, sidecar, mtime));
+				ctx.seenVideos.add(id);
+				ctx.indexedIds.add(id);
+				ctx.counters.indexed++;
+				foundAny = true;
+			}
 		}
 		if (++ctx.counters.processed % BATCH === 0) {
 			if (batch.length) {
