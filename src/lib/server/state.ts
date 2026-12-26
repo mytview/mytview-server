@@ -7,7 +7,8 @@
  */
 import Database from 'better-sqlite3';
 import path from 'node:path';
-import { DB_PATH } from './config';
+import { DB_PATH, SERVER_VERSION } from './config';
+import { keepCopy, pruneCopies } from './statecopies';
 
 const STATE_PATH = path.join(path.dirname(DB_PATH), 'state.db');
 
@@ -142,7 +143,9 @@ CREATE TABLE IF NOT EXISTS user_prefs (
     still_watching_after INTEGER NOT NULL DEFAULT 3,
     subtitle_size        TEXT NOT NULL DEFAULT 'medium',   -- small | medium | large
     subtitle_color       TEXT NOT NULL DEFAULT 'white',    -- white | yellow
-    browse_prefs         TEXT                              -- JSON { libraryId: { sort?, genre? } }; NULL = none
+    browse_prefs         TEXT,                             -- JSON { libraryId: { sort?, genre? } }; NULL = none
+    theme                TEXT,                             -- web theme id (lib/themes.ts); NULL = the server's
+    layout               TEXT                              -- JSON { nav?, corners? } (lib/layoutOptions.ts); NULL = the server's
 );
 
 -- Owner-generated single-use password-reset links (we track no email, so an owner hands the user a
@@ -311,14 +314,13 @@ export function stateDb(): Database.Database {
 	const d = new Database(STATE_PATH);
 	d.pragma('journal_mode = WAL');
 	d.pragma('foreign_keys = ON');
+	// BEFORE anything below changes the file: another version's first start keeps the data as it was.
+	copyBeforeUpdate(d);
 	d.exec(SCHEMA);
 	// Column migrations for tables that predate a field (CREATE IF NOT EXISTS can't add columns).
 	// Session device label + last-seen power the "manage your logged-in devices" list (auth.ts).
 	addColumnIfMissing(d, 'sessions', 'last_seen', 'INTEGER');
 	addColumnIfMissing(d, 'sessions', 'label', 'TEXT');
-	// Sessions created before last_seen existed have NULL — seed them from created_at so the
-	// manage-devices list shows a real time (not "unknown"); touchSession keeps it fresh afterward.
-	d.exec('UPDATE sessions SET last_seen = created_at WHERE last_seen IS NULL');
 	// Account deactivation (owner can suspend a login without deleting its watch state). NULL = active;
 	// a timestamp = suspended. Login is rejected while set; see auth.ts and the login routes.
 	addColumnIfMissing(d, 'users', 'deactivated_at', 'INTEGER');
@@ -333,19 +335,91 @@ export function stateDb(): Database.Database {
 	// Per-library browse state (prefs.ts): JSON map libraryId → { sort?, genre? }. Server-owned so a
 	// sort/filter chosen on one device is how that library opens everywhere. NULL = no saved state.
 	addColumnIfMissing(d, 'user_prefs', 'browse_prefs', 'TEXT');
-	// Owner-defined library display order (/admin/libraries ↑↓). Backfill pre-existing rows with their
-	// id (== the old resolveLibraries order) so a migrated deploy keeps its scan order; the previously
-	// name-sorted nav simply becomes explicit. Idempotent — only NULLs are touched.
+	// The web theme a viewer picked (appearance.ts). NULL = whatever the owner set for the server.
+	// Web only, so it is not part of the prefs the apps read and write (prefs.ts leaves it alone).
+	addColumnIfMissing(d, 'user_prefs', 'theme', 'TEXT');
+	// The layout options a viewer picked (appearance.ts): JSON holding only the ones they chose, each of
+	// the others following the server's. Web only, like the theme.
+	addColumnIfMissing(d, 'user_prefs', 'layout', 'TEXT');
+	// Owner-defined library display order (/admin/libraries ↑↓). Pre-existing rows are backfilled with
+	// their id (== the old resolveLibraries order) in fillAddedColumns, so a migrated deploy keeps its
+	// scan order; the previously name-sorted nav simply becomes explicit.
 	addColumnIfMissing(d, 'libraries', 'sort_order', 'INTEGER');
-	d.exec('UPDATE libraries SET sort_order = id WHERE sort_order IS NULL');
 	// Federation virtual libraries need path NULL, but pre-federation dbs created the column
 	// NOT NULL — and SQLite can't relax that via ALTER, so this is the one rebuild migration.
 	// Runs AFTER the column migrations above so the copy includes every column.
 	// Per-link stream cap (sharer side) — added after fed_links first shipped, same day.
 	addColumnIfMissing(d, 'fed_links', 'max_streams', 'INTEGER');
 	relaxLibrariesPathNotNull(d);
+	fillAddedColumns(d);
+	// Which version last opened this data: what copyBeforeUpdate compares on the next start. Written
+	// only when it changes, so an ordinary start writes nothing.
+	const was = d.prepare(`SELECT value FROM app_meta WHERE key = 'server_version'`).get() as
+		| { value: string }
+		| undefined;
+	if (was?.value !== SERVER_VERSION) {
+		d.prepare(
+			`INSERT INTO app_meta (key, value) VALUES ('server_version', ?)
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+		).run(SERVER_VERSION);
+	}
 	_state = d;
 	return _state;
+}
+
+/**
+ * Rows written before a column existed, given the value the code expects. Run when the database
+ * opens AND after a restore (backup.ts), which can bring in rows from an older server: keep every
+ * such fill here so the two never differ. Each statement touches only rows that still need it.
+ */
+export function fillAddedColumns(d: Database.Database): void {
+	// Sessions created before last_seen existed have NULL — seed them from created_at so the
+	// manage-devices list shows a real time (not "unknown"); touchSession keeps it fresh afterward.
+	d.exec('UPDATE sessions SET last_seen = created_at WHERE last_seen IS NULL');
+	// Library order: rows from before the column take their id, which was the order then.
+	d.exec('UPDATE libraries SET sort_order = id WHERE sort_order IS NULL');
+}
+
+/**
+ * The first start of another version keeps a copy of the data as the version before left it
+ * (statecopies.ts), before the schema and the migrations above touch the file. It is what makes
+ * "the update went wrong" recoverable without the owner having thought of a backup beforehand.
+ * Nothing is kept for a database with no account (nothing in it is worth keeping) or when the
+ * version is the one that opened it last. Data from before this existed carries no version: that
+ * counts as another version, so the update that brings this in is itself covered.
+ */
+function copyBeforeUpdate(d: Database.Database): void {
+	const has = (table: string) =>
+		!!d.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table);
+	if (!has('users')) return;
+	if ((d.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c === 0) return;
+	const was = has('app_meta')
+		? ((d.prepare(`SELECT value FROM app_meta WHERE key = 'server_version'`).get() as
+				| { value: string }
+				| undefined)?.value ?? null)
+		: null;
+	if (was === SERVER_VERSION) return;
+	const copy = keepCopy(d, SERVER_VERSION);
+	if (copy) {
+		pruneCopies('update');
+		console.log(
+			`[mytview] state: first start of ${SERVER_VERSION} on data from ${was ?? 'an earlier version'}; ` +
+				`the data as it was is kept in ${copy.file}`
+		);
+	}
+}
+
+// --- "the rows were replaced" ----------------------------------------------------------------
+//
+// A restore (backup.ts) replaces every row of this database while the server runs. A module that
+// REMEMBERS something it read from here (the owner's id, a secret, a per-link counter) registers a
+// function that forgets it. Anything read fresh on each request needs nothing.
+const _forget: (() => void)[] = [];
+export function onStateReplaced(forget: () => void): void {
+	_forget.push(forget);
+}
+export function stateReplaced(): void {
+	for (const forget of _forget) forget();
 }
 
 /** One-time rebuild dropping `libraries.path`'s NOT NULL (NULL = a federation virtual library).

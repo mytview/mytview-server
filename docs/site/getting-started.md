@@ -18,12 +18,19 @@ Libraries, Sharing, Users and Federation inside it.
 
 ## Step 2: Add your first library
 
-**Avatar menu → Server → Libraries → Add**
+**Avatar menu → Server → Libraries**
 
 A library is a folder inside your mounted media plus a **format**, which tells the indexer what to
-expect in it. Give it a name, pick the format, and use **Browse** to choose the folder (leaving it
-blank means the whole mount). The two checkboxes can stay at their defaults for now: new channels
-public, shown in the Recent feed.
+expect in it. On a new server the page has already looked at your media folder: under **Found in your
+media folder** it lists the folders that look like libraries, each with a name and a format. Untick
+what you do not want and press the add button. Looking only reads the folder, and nothing is added
+until you press it. Movies start with **in Recent** unticked: a film collection has its own tab, and
+it would otherwise bury everything else in the feed.
+
+To add one by hand instead, use **Add a library** below: give it a name, pick the format, and use
+**Browse** to choose the folder (leaving it blank means the whole mount). The two checkboxes can stay
+at their defaults for now: new channels public, and shown in the Recent feed unless the format is
+movies.
 
 | Your folder holds | Format | What it expects |
 | --- | --- | --- |
@@ -31,9 +38,11 @@ public, shown in the Recent feed.
 | TV shows: one folder per show, seasons, `SxxExx` filenames, Kodi/Emby `.nfo` | **series** | `tvshow.nfo` is optional; episodes read their own `.nfo` or fall back to the filename. |
 | Films: `Name (Year)/` folders with `movie.nfo`, `poster.jpg`, `fanart.jpg` | **movies** | One poster wall per library. Trailers and samples are skipped; the largest file is the feature. |
 
-Save. Indexing starts immediately in the background; a spinning ring around your avatar shows
-progress, and the first items appear within seconds. Add as many libraries as you have kinds of
-folders. A mixed mount is fine: each library is its own subfolder. Details and every field the indexer
+Either way, indexing starts immediately in the background, and the first items appear within seconds.
+The Libraries page shows how far along each library is, a spinning ring around your avatar shows that
+a scan is running wherever you are, and when the first index is done the page takes you to Recent
+(or to your first library, when none of them shows in Recent).
+Add as many libraries as you have kinds of folders. A mixed mount is fine: each library is its own subfolder. Details and every field the indexer
 reads: [Libraries and formats](/docs/configuration/libraries/).
 
 :::note[Nothing appeared?]
@@ -82,9 +91,8 @@ remote-control navigation, background audio and offline downloads.
 - **Away from home:** the apps need to reach the server. A VPN or tailnet is the simplest way; a public
   address behind a reverse proxy with TLS is the other ([reverse proxy setup](/docs/configuration/reverse-proxy/)).
 
-The apps start with a 14-day trial, then a one-time purchase per store; an app installed before
-1 November 2026 stays free forever. The web player and the Samsung TV app are always free (the Samsung app is still
-in Samsung's review; owners who don't want to wait can [build and sideload it](https://github.com/mytview/mytview-tizen)).
+The apps are free. The Samsung TV app is still in Samsung's review; owners who don't want to wait
+can [build and sideload it](https://github.com/mytview/mytview-tizen).
 Where to get each one: [The apps](/docs/configuration/apps/).
 
 ## Step 7: Three settings worth a look on day one
@@ -100,8 +108,8 @@ only happens when a device cannot play a file directly.
 ### Show in Recent
 
 A library you browse deliberately, a film collection say, can stay out of the Recent feed while
-remaining fully searchable and reachable from its tab. Untick **Show this library's items in the
-Recent feed** on the library.
+remaining fully searchable and reachable from its tab. That is how a movies library starts; tick or
+untick **Show this library's items in the Recent feed** on any library to change it.
 
 ### Subtitles, per person
 

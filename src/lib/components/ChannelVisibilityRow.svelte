@@ -131,7 +131,7 @@
 					type="checkbox"
 					checked
 					disabled
-					class="accent-sky-400 opacity-60"
+					class="accent-info opacity-60"
 					aria-label="{l.name} (whole library shared)"
 					title="Shared via the whole-library grant — use the library row to change"
 				/>
@@ -142,7 +142,7 @@
 					value={l.id}
 					bind:group={fedIds}
 					onchange={scheduleSave}
-					class="accent-sky-400"
+					class="accent-info"
 					aria-label={l.name}
 					title="Share “{channel.name}” with {l.name}'s server"
 				/>

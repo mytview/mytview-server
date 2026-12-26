@@ -11,7 +11,7 @@
  */
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { env } from '$env/dynamic/private';
-import { stateDb } from './state';
+import { stateDb, onStateReplaced } from './state';
 import type { ChannelSummary } from '$lib/types';
 
 // media/thumb are keyed by VIDEO id; poster/fanart by CHANNEL id. The kind is part of the MAC, so a
@@ -27,6 +27,8 @@ export type MediaKind = 'media' | 'thumb' | 'poster' | 'fanart' | 'hls' | 'cast'
 const DEFAULT_TTL_S = 12 * 3600;
 
 let _secret: Buffer | null = null;
+// A restored backup brings its own signing secret (backup.ts): read it again.
+onStateReplaced(() => (_secret = null));
 function secret(): Buffer {
 	if (_secret) return _secret;
 	const fromEnv = env.MEDIA_URL_SECRET?.trim();

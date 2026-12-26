@@ -8,6 +8,7 @@ import {
 } from '$lib/server/auth';
 import { isOwner } from '$lib/server/visibility';
 import { getUserPrefs, setUserPrefs } from '$lib/server/prefs';
+import { layoutPatchFrom, setUserLayout, setUserTheme } from '$lib/server/appearance';
 import {
 	plexUrl,
 	setPlexUrl,
@@ -82,6 +83,29 @@ export const actions: Actions = {
 			subtitleColor: String(data.get('color') ?? '') as 'white' | 'yellow'
 		});
 		return { ok: true };
+	},
+
+	// The web theme (appearance.ts). Saved to the account, so it follows the viewer to every browser
+	// they sign in on. The Appearance pickers show the theme and layout in effect (the layout's data),
+	// which is the server's until the account picks here.
+	theme: async ({ request, locals }) => {
+		if (!locals.user) throw error(401);
+		const id = String((await request.formData()).get('theme') ?? '');
+		if (!setUserTheme(locals.user.id, id)) {
+			return fail(400, { themeError: 'That theme is not on the list.' });
+		}
+		return { themed: true };
+	},
+
+	// The layout options (appearance.ts), saved to the account like the theme. A form names the
+	// options it changes; the others keep what they had. The side menu's own collapse button posts
+	// here from every page.
+	layout: async ({ request, locals }) => {
+		if (!locals.user) throw error(401);
+		if (!setUserLayout(locals.user.id, layoutPatchFrom(await request.formData()))) {
+			return fail(400, { layoutError: 'That is not one of the choices.' });
+		}
+		return { arranged: true };
 	},
 
 	// (Was the default action — named when the Plex section landed; the form posts ?/password.)

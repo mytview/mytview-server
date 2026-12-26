@@ -10,6 +10,11 @@ Whatever you run it on, the server is the same image and the same three mounts: 
 Pick your platform; the sections after the platforms cover hardware transcoding, reverse proxies,
 updates and backups for all of them.
 
+<Aside title="On a Mac, without Docker">
+[MytView Desktop](/docs/desktop/) is this same server as one Mac app: install it, choose the folder
+that holds your videos, and watch. The rest of this page is for the container.
+</Aside>
+
 ## Before you start
 
 - **Where your videos are.** A folder on the same machine, or a share mounted on it. Any layout works
@@ -246,13 +251,19 @@ moment. The full set of proxy variables is in [Behind a reverse proxy](/docs/con
 Pull the new image and recreate the container: on Unraid, the Docker tab's update button; on Synology,
 the project's *Build* then *Start*; on TrueNAS, the app's update; with compose,
 `docker compose pull && docker compose up -d`. Nothing else is needed. The index and your accounts
-carry over, and the library is never touched.
+carry over, and the library is never touched. Before a new version starts for the first time the
+server keeps a copy of its accounts and watch state, so an update can be undone
+([Backup and moving](/docs/configuration/backup/)).
 
 ## What to back up
 
-Only the `/data` folder. It holds the accounts, sessions, watch progress and the library index. The
-index rebuilds itself from disk; the rest does not. The transcode folder is disposable, and your
-library is yours already.
+One file. **Avatar menu → Server → Backup → Download a backup** gives you the accounts, the watch
+progress, the libraries, the sharing and the settings, made while the server runs, and the same page
+puts it back or starts another server from it: [Backup and moving](/docs/configuration/backup/).
+
+If you back up folders instead, `/data` is the one that matters. It holds all of the above and the
+library index; the index rebuilds itself from disk, the rest does not. The transcode folder is
+disposable, and your library is yours already.
 
 <Aside type="tip" title="Installed and signed up?">
 The server is empty until you tell it where your libraries are. [Getting started](/docs/getting-started/)

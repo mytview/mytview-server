@@ -17,4 +17,8 @@ build
 # Deployment orchestration isn't part of the server image
 docker-compose.yml
 
+# In the public repository the Mac app's source sits inside this context (desktop/). The image
+# is built from the server alone.
+desktop
+
 .DS_Store

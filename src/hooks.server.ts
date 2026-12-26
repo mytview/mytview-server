@@ -8,6 +8,9 @@ import { stateDb } from '$lib/server/state';
 import { userForSession, touchSession, SESSION_COOKIE } from '$lib/server/auth';
 import { shareGrantsMedia, shareGrantsThumb } from '$lib/server/share';
 import { verifyMedia, type MediaKind } from '$lib/server/mediaToken';
+import { layoutFor, themeFor } from '$lib/server/appearance';
+import { hasShell, themedShell } from '$lib/themes';
+import { layoutShell } from '$lib/layoutOptions';
 
 let started = false;
 
@@ -20,10 +23,10 @@ export const init: ServerInit = () => {
 	stateDb(); // durable users/sessions/watch schema
 
 	// Kick the first scan (async + batched, so it yields to the server as it runs).
-	if (SCAN_ON_START) void runScan();
+	if (SCAN_ON_START) void runScan(false, { why: 'startup' });
 
 	// Periodic incremental rescan to pick up new downloads (cheap; mtime-gated).
-	if (SCAN_INTERVAL_MIN > 0) setInterval(() => void runScan(), SCAN_INTERVAL_MIN * 60_000);
+	if (SCAN_INTERVAL_MIN > 0) setInterval(() => void runScan(false, { queue: false, why: 'timer' }), SCAN_INTERVAL_MIN * 60_000);
 
 	// Federation catalog sync — cadence is an OWNER SETTING (app_meta 'fed_sync_min', default 30min
 	// vs the scan's 5 — network I/O against someone else's home server), so the driver ticks every
@@ -55,6 +58,10 @@ export const handle: Handle = async ({ event, resolve }) => {
 		pathname === '/login' ||
 		pathname === '/signup' ||
 		pathname === '/reset' || // owner-issued single-use reset link, opened while logged OUT (auth.ts)
+		// Restoring a backup on a server with no account yet, the other way to start one (backup.ts).
+		// Both check for themselves: open while there is no account, the owner's afterwards.
+		pathname === '/restore' ||
+		pathname === '/restore/upload' ||
 		pathname === '/link/web' || // self-authenticates via a single-use punch-out code (auth.ts)
 		pathname === '/api/v1/auth/login' ||
 		pathname === '/api/v1/auth/device/start' ||
@@ -158,7 +165,16 @@ export const handle: Handle = async ({ event, resolve }) => {
 		return new Response(null, { status: 303, headers: { location: `/login${next}` } });
 	}
 
-	const res = await resolve(event);
+	// Pages are drawn in the viewer's theme and layout from the first byte (appearance.ts): the shell
+	// is written with the defaults and the viewer's are put in their place here, so there is no flash
+	// of the default colours, no menu jumping from the top to the side, and no script in the head.
+	// Only a page has a shell; the lookups are skipped for everything else.
+	const res = await resolve(event, {
+		transformPageChunk: ({ html }) =>
+			hasShell(html)
+				? layoutShell(themedShell(html, themeFor(event.locals.user)), layoutFor(event.locals.user))
+				: html
+	});
 	// Authenticated JSON must never be stored by a shared cache — a `Cookie` request header does NOT
 	// inhibit caching the way `Authorization` does (RFC 9111), so behind a caching proxy one user's
 	// watch state / sessions list could be served to another. Routes that set their own policy (the

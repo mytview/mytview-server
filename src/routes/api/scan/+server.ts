@@ -15,7 +15,7 @@ export const POST: RequestHandler = async ({ url, locals }) => {
 	const full = url.searchParams.get('full') === '1';
 	if (full && !isOwner(locals.user)) throw error(403, 'full re-parse is owner-only');
 	return json(
-		(await runScan(full)) ??
+		(await runScan(full, { why: full ? 'full rescan request (POST /api/scan?full=1)' : 'rescan request (POST /api/scan)' })) ??
 			scanStatus().last ?? { channels: 0, videos: 0, indexed: 0, pruned: 0, elapsed_s: 0 }
 	);
 };

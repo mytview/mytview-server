@@ -187,10 +187,10 @@
 	</h2>
 	<div class={card}>
 		<p class="text-[13px] leading-relaxed text-muted">
-			Native apps connect to this same server — with offline-friendly navigation, background audio,
+			Native apps connect to this same server, with offline-friendly navigation, background audio,
 			and proper TV remotes. Stores approve each device class separately, so availability differs
-			per platform, and
-			<span class="text-base-content">anything installed before 1 November 2026 stays free forever</span>.
+			per platform.
+			<span class="text-base-content">The apps are free.</span>
 		</p>
 		<ul class="mt-3 space-y-1.5 font-mono text-xs">
 			<li>
@@ -220,7 +220,7 @@
 				<span class="text-faint">(open beta)</span>
 			</li>
 			<li><span class="text-muted">Google TV</span> <span class="text-faint">— in store review</span></li>
-			<li><span class="text-muted">Samsung TV</span> <span class="text-faint">— free, coming to the Samsung store</span></li>
+			<li><span class="text-muted">Samsung TV</span> <span class="text-faint">— coming to the Samsung store</span></li>
 		</ul>
 	</div>
 

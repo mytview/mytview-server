@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, tick } from 'svelte';
 	import { fmtDuration, fmtViews, fmtDate, relDate } from '$lib/format';
+	import { watchForStuck } from '$lib/stuckVideo';
 	import type Hls from 'hls.js'; // type-only; lazy-imported when a video actually needs HLS
 	import type { PageData } from './$types';
 
@@ -73,6 +74,27 @@
 	function onPlaying() {
 		failed = false;
 		hlsRecoveries = 0;
+		played = true;
+		endStuckWatch();
+	}
+
+	// A file this browser reads but cannot decode, with no MediaError to say so (`$lib/stuckVideo`):
+	// the same fallback as a decode error. Player.svelte has the twin of this.
+	let played = false;
+	let stopStuckWatch: (() => void) | null = null;
+	function endStuckWatch() {
+		stopStuckWatch?.();
+		stopStuckWatch = null;
+	}
+	function onLoadedMetadata() {
+		endStuckWatch();
+		if (!videoEl || onHls || played || data.state !== 'ok') return;
+		stopStuckWatch = watchForStuck(videoEl, () => {
+			stopStuckWatch = null;
+			if (onHls || played || data.state !== 'ok') return;
+			if (data.hlsUrl) void switchToHls();
+			else failed = true;
+		});
 	}
 
 	// Known silent-audio sources go straight to HLS — attempting the original would play video with
@@ -86,6 +108,7 @@
 	});
 
 	onDestroy(() => {
+		endStuckWatch();
 		hlsInst?.destroy();
 		hlsInst = null;
 	});
@@ -153,6 +176,7 @@
 							playsinline
 							onerror={onError}
 							onplaying={onPlaying}
+							onloadedmetadata={onLoadedMetadata}
 							class={portrait
 								? 'mx-auto block max-h-[calc(100vh_-_10rem)] max-w-full rounded-lg border border-line bg-black'
 								: 'w-full max-h-[calc(100vh_-_10rem)] rounded-lg border border-line bg-black object-contain'}
@@ -210,7 +234,7 @@
 					{#if data.video.description}
 						<div class="mt-5 max-w-[78ch]">
 							<div
-								class="leading-relaxed whitespace-pre-wrap text-[14px] text-neutral-300 {descOpen
+								class="leading-relaxed whitespace-pre-wrap text-[14px] text-base-content/90 {descOpen
 									? ''
 									: 'line-clamp-6'}"
 							>

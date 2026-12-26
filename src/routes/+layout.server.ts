@@ -2,6 +2,7 @@ import type { LayoutServerLoad } from './$types';
 import { isOwner, canInvite } from '$lib/server/visibility';
 import { listLibraries } from '$lib/server/libraries';
 import { visibleLibraryIds } from '$lib/server/queries';
+import { layoutFor, themeFor } from '$lib/server/appearance';
 
 export const load: LayoutServerLoad = ({ locals }) => {
 	const user = locals.user;
@@ -18,6 +19,11 @@ export const load: LayoutServerLoad = ({ locals }) => {
 		user,
 		isOwner: isOwner(user),
 		canInvite: canInvite(user),
-		libraries
+		libraries,
+		// The theme and the layout options this viewer's pages are drawn with. The server already put
+		// them in the page shell; the layout keeps the shell in step when an answer changes without a
+		// page load (signing in or out, picking another theme, moving the menu).
+		theme: themeFor(user),
+		layout: layoutFor(user)
 	};
 };

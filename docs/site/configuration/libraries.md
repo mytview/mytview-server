@@ -10,12 +10,61 @@ A library is a name, a format and a folder relative to the mounted media root (b
 itself). Two libraries cannot share a folder, and a folder cannot be outside the mount. Each library
 also carries two defaults: whether channels or shows that appear in it are **private by default** (off
 by default, so new content is public), and whether its items **show in the Recent feed** (on by
-default). The arrows set the order of the header tabs, the promoted tabs in the TV apps, the pickers
-and the scan itself. Adding, editing or deleting a library starts a full rescan; deleting also removes
-any federated content mapped into it.
+default for channels and series, off for movies: a film collection is browsed from its own page, and
+two thousand films would bury everything else in the feed).
+
+Each library is a card. Drag a card (by its handle on a touch screen), or press the up and down arrow
+keys on its handle, to set the order of the header tabs, the promoted tabs in the TV apps, the pickers
+and the scan itself.
+
+A change to one library reads that library again, not all of them. Adding or deleting a library, or
+giving it another folder or format, re-reads it and any library whose folder overlaps it; the others
+are only checked for changed files, which takes seconds. Ticking a box or renaming a library re-reads
+nothing. Deleting a library also removes any federated content mapped into it.
 
 Media files: `.mp4`, `.mkv`, `.webm`, `.m4v`. Images: `.jpg`, `.jpeg`, `.png`, `.webp`. Artwork files
 named `poster.*` and `fanart.*` (or `banner.jpg`) are recognised in channel, show and movie folders.
+
+## Suggested libraries
+
+On a server with no library yet, this page looks at your media folder by itself and lists, under
+**Found in your media folder**, the folders that look like libraries, each with a proposed name and
+format. Each row names a few of the things found in that folder, so you can tell what it is, and has
+an **in Recent** box that starts ticked for channels and series and unticked for movies. Untick what
+you do not want, change a name or a format, and press the add button: the ticked folders become
+libraries and one scan starts. Once you have libraries, **Suggest libraries** runs the same look again
+and shows only what is not a library yet. Looking only reads your folder, and nothing is added until
+you press the button.
+
+While the scan runs, the page shows a ring around the number of videos found so far, the folder being
+read, the artwork of titles as they are added, and each library with a bar of its own: how many of its
+folders have been read and how many videos were found. The first time libraries
+are added to a server, the page takes you to Recent when indexing is done (or to the first library,
+when none of them shows in Recent); click anywhere on the page to stay on it instead. A Recent page
+with nothing to list says so and links to the libraries.
+
+How a folder is judged:
+
+- By what is inside it, never by its name. The server finds the first video under a folder and looks
+  at the files beside it: a `.info.json` sidecar means a channel, `tvshow.nfo` or season folders with
+  `SxxExx` files mean a show, `movie.nfo` or a `Name (Year)` folder means a movie. A folder whose
+  subfolders are mostly one of those is suggested as a library of that format.
+- Libraries can be any number of folders down. With `kids/shows` and `kids/movies`, both are
+  suggested and `kids` itself is not.
+- A suggestion is **ticked** when at least half the items looked at carry metadata the scan reads.
+  Otherwise it is listed unticked with the reason, for example shows whose episodes have no `.nfo`.
+- **Left out** names the folders that hold videos but fit no format, with the reason: a mix of kinds
+  (a library holds one kind, so give each kind a folder of its own), or only video formats that are
+  not listed. Folders with no videos are not mentioned.
+- A single channel folder beside other libraries (say `kids/singalong` next to `kids/shows`) is
+  offered through its parent: the row is named after the channel (Kids Singalong), its folder is
+  `kids`, and it is unticked. Ticking it adds `kids` as a channels library that lists that channel.
+  That works because a channels library skips subfolders that are libraries themselves, so
+  `kids/shows` and `kids/movies` stay libraries of their own.
+- A large folder is judged from a sample of its subfolders, so the counts shown are estimates.
+
+A suggestion is only a starting point: any folder can still be added by hand below, and every
+library can be edited afterwards.
 
 ## Channels
 
@@ -117,9 +166,20 @@ system's temporary folder and are fetched again after a restart clears it.
 - A scan runs at start-up and then every `SCAN_INTERVAL` minutes (default 5; 0 disables). It is
   incremental: a sidecar whose modification time is unchanged is skipped, and files that vanished are
   pruned. It runs in the background in small batches, so the site stays responsive.
+- A scan lists each folder once and reads several files at once, in the order of the walk. How many
+  depends on Node's thread pool: the image sets `UV_THREADPOOL_SIZE` to 16 and a scan uses at most
+  half of it, so requests from people watching always have threads of their own. The first index of a
+  library on a network disk is mostly waiting for that disk: creator videos carry large sidecars
+  (several megabytes each is common), and all of them have to be read once.
 - Libraries that have never been indexed are scanned first, and tabs appear as soon as a library has
-  items, not when the whole scan ends. A rescan requested while one is running queues one follow-up
-  rather than being dropped.
+  items, not when the whole scan ends. A rescan you ask for while one is running queues one follow-up
+  rather than being dropped; the timed rescan is skipped instead, since a scan is already looking.
+- **The log says what a scan did** (`docker logs mytview`). Every scan logs who asked for it (the
+  timer, a library you added, a rescan request) and, for each library, how many items it holds, how
+  many it read, how much data that was and how long it took. A scan that runs long adds a line every
+  30 seconds with where it is and how fast it is reading, and one for any folder that took more than
+  15 seconds. A slow scan is nearly always a slow disk, and these lines show it: a routine rescan
+  should read almost nothing.
 - Subtitle sidecars are rediscovered on every scan, expired share links are removed at its end, and
   card-size artwork variants are prepared after any scan that found something.
 - **Rescan library** in the avatar menu (and pull-to-refresh in the apps) is incremental. **Full
@@ -130,11 +190,6 @@ system's temporary folder and are fetched again after a restart clears it.
 - To force a complete re-parse after a metadata change, stop the server, delete `index.db*` in
   `/data` (never `state.db`), and start it again. Owner choices about visibility survive that,
   because "have I seen this channel before" is kept in the durable database.
-- **The same title twice.** When two files carry the same id (a video copied into a second channel
-  folder, a movie kept in two folders), one copy is used: the one whose path sorts first, the same
-  on every scan. The other is ignored and named once in the server log (`is in the library twice`);
-  it takes over by itself if the first is deleted. A folder that holds nothing but such copies is
-  not listed. Two *different* episodes whose `.nfo` files state the same id are both listed.
 - Programmatic: `POST /api/scan` with a session cookie or a bearer token; `?full=1` is owner-only.
 
 **Virtual libraries** have no folder: they are created from the Federation page to hold content

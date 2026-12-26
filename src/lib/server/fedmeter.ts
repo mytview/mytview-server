@@ -10,7 +10,7 @@
  * - CONSUMPTION rolls up durably into state.fed_serve_stats (one row per link per UTC day),
  *   buffered in memory and flushed periodically — never one sqlite write per Range request.
  */
-import { stateDb } from './state';
+import { stateDb, onStateReplaced } from './state';
 
 const STREAM_WINDOW_MS = 60_000;
 const FLUSH_MS = 15_000;
@@ -73,6 +73,12 @@ interface Pending {
 }
 const pending = new Map<string, Pending>(); // `${linkId}|${day}` → counters
 let flushTimer: ReturnType<typeof setInterval> | null = null;
+// Both maps are keyed by link id, and a restore (backup.ts) replaces the links: what was counted
+// for the old ones must not be written against whichever link has that id afterwards.
+onStateReplaced(() => {
+	active.clear();
+	pending.clear();
+});
 
 const dayKey = (): string => new Date().toISOString().slice(0, 10);
 

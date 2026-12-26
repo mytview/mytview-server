@@ -158,12 +158,35 @@ walked (`null` = end-of-scan cleanup), `videos` = items recognized so far this s
 re-parsed. **`seq`** (added 0.4.1, additive): a counter that bumps on every completed scan that CHANGED
 the index. Poll it and re-fetch cached lists/nav when it moves (a fast scan can start and finish between
 two polls, so watching the `scanning` flag alone misses completions). Rescan requests that collide with a
-running scan are QUEUED server-side (one latched follow-up), never dropped. Render it wherever an indexing state shows (e.g. "Indexing Movies: 214 videos so far…") so a
+running scan are QUEUED server-side (one latched follow-up), never dropped (the server's OWN timed rescan
+is the one exception: it is skipped while a scan runs, since 2026-12-24). Render it wherever an indexing state shows (e.g. "Indexing Movies: 214 videos so far…") so a
 first boot / just-added library reads as *working*, never as broken-empty. Two server behaviors back it:
 **never-indexed libraries are scanned first** (a just-added library's content appears within seconds, the
 full re-parse of established libraries queues behind it), and channel `video_count`s refresh **per batch**
 (nav tabs / `GET libraries` include the new library while its walk is still running; clients that fetch
 the libraries list once per launch will see it on their next fetch or via their status poll).
+**`progress.libraries`** (added 2026-12-24, additive, **sent to the OWNER only**; every other account
+gets `progress` without the key, because it names libraries that account may have no access to): one
+entry per library of the scan, in the order they are read,
+`{ name, format, state: 'waiting' | 'scanning' | 'done', videos, done, total, current }`. `done`/`total` count
+the library's TOP-LEVEL FOLDERS (channels, shows, films), known from one listing before anything is
+opened; `videos` = titles recognised in that library so far; `current` = the name of the top-level
+folder being read right now (`null` unless `scanning`), the line that shows a scan moving. It says how far each walk is, never how
+long is left (a show of 300 episodes is one folder, like a single film), so a client draws one bar per
+library and MUST NOT add them into one percentage or a time estimate. Label the unit "folders": a
+folder with nothing in it is not a show. The web draws it on `/admin/libraries` and in the owner's
+first-run empty state (`ScanProgress.svelte`); natives do not use it yet.
+**`progress.found`** (added 2026-12-24, additive, **OWNER only**, same reason): the last twelve titles
+the scan ADDED that have a picture, oldest first, `{ n, art: 'poster' | 'thumb', id, title }`. `n` counts
+up through the scan, so a screen can tell the ones it has shown. The picture is the title's usual
+image route for that id (`poster`: a film's or a show's; `thumb`: a creator video's), never a file
+path; an episode is not listed, its show is, once. Unchanged titles are not listed, so a routine
+rescan has none. The web shows them as a strip of artwork in the progress card, let in one at a time.
+**Which libraries a scan re-reads** (2026-12-24): a library added, deleted, or given another folder or
+format is re-read together with any library whose folder overlaps it; every other library is only
+checked for changed files. Ticking a library's boxes or renaming it starts no re-read (a renamed
+movies library gets the routine scan, which renames its tile). So a library change is seconds, where
+it used to re-read every library; nothing for a client to do.
 **Channel tile art fallback** (added 0.4.8): a channel with no `poster.jpg|png|webp` in its folder
 gets its newest video's thumbnail as `poster` (signed `/thumb/<videoId>`), decided server-side in
 `signChannelArt` from `fallback_thumb_id`, so no client renders an initial where a picture exists.
@@ -385,6 +408,8 @@ its own.
 - **Where on the page** is each client's own. The video page shows cast and facts under the
   description. A show's page keeps the episodes close to the top: web lists the facts under the cast;
   iOS shows three lines of plot and the cast, and opens the full plot and the facts with "More".
+  A TV has width to spare: Tizen (0.1.46) puts a video's facts beside the picture, and on a show's
+  page three lines of plot with the facts beside them, then the cast row, then the episodes.
 - **How a long cast is shown follows the input device** (owner 2026-12-23). With touch or a remote the
   row scrolls sideways. On the web, where a sideways row means dragging a scrollbar, the cast is ONE
   row of as many people as fit, then a "Show all N" control that opens the rest as further rows.
@@ -473,8 +498,8 @@ and every picker all read this same order.
 and every other letter exactly as the owner typed it (the web's `text-transform: capitalize`): a lower-case
 "kids shows" reads "Kids Shows", and "YouTube" stays "YouTube". Never lower-case the rest of a word. Swift's
 `String.capitalized` does, and the Apple apps showed "Youtube" until the Kit's `libraryTitle()` replaced it
-(iOS + tvOS). Android raises only the first character of the whole name ("Kids shows"): a small alignment
-still to do.
+(iOS + tvOS). Tizen follows it since 0.1.45 (`format.js` `libraryTitle`). Android raises only the first
+character of the whole name ("Kids shows"): a small alignment still to do.
 **Last-open library (presentation rule, 2026-12-23):** a client whose library picker is a MENU (one tap
 to open it, one to choose) reopens the library the viewer last had open **on that device**, across
 launches, so going to the library never asks for the choice twice. Device-local state, deliberately not a
@@ -541,9 +566,9 @@ watched" can never land the other way round.
 **Client rule: the end is final.** When an item plays to its end the client sends ONE explicit
 `{watched:true}` and from then on writes NO bare `{position}` for that item, not on pause, teardown or
 exit, unless the viewer goes back (more than 3 s before the end) and plays again. A position is only
-worth reporting while there is something left to resume. Apple follows this since 2026-12-22; Android
-and Tizen still report a position on exit and rely on the server rule above (backport tracked in the
-matrix).
+worth reporting while there is something left to resume. Apple follows this since 2026-12-22 and
+Tizen since 0.1.45 (2026-12-23); Android still reports a position on exit and relies on the server
+rule above (backport tracked in the matrix).
 
 ## Write endpoints
 
@@ -583,6 +608,21 @@ All scoped to the caller's own `user_id`: you can only ever see/kill your **own*
 > Sign-out flow: `DELETE …/sessions/current` (best-effort) **then** clear the local token. Revoking another
 > device makes that device's next authenticated call return `401`, which drops it to login (see the 401
 > contract in Conventions).
+
+### Your own name and password (added 2026-12-25)
+- `POST /api/v1/me/credentials` with `{ currentPassword, username?, password? }` →
+  `{ user: { id, username }, signedOut }`: the signed-in account changes its own sign-in name, its own
+  password, or both. It stays the same account, so its watch state and everything else stay.
+  `currentPassword` is always required, so a device left signed in cannot take the account over.
+- The session that makes the call stays signed in. A new **password** signs every OTHER device of the
+  account out (`signedOut` is how many), exactly like the web's Account page; a new **name** alone signs
+  nobody out. Other devices then get `401` on their next call (the 401 contract in Conventions).
+- Refusals, each with a `message` for the person: `400` a field is missing, the name is shorter than 2 or
+  longer than 64 characters, or the password is shorter than the server's minimum; `403` the current
+  password is wrong; `409` another account has that name (names compare without regard to case); `429`
+  too many attempts in a minute. The rules are the server's: a client shows the `message` and does not
+  repeat them.
+- A server older than this answers `404`.
 
 ### §Share links (added 2026-12-22, capability `sharelinks`)
 A share link is a public address (`/s/<token>`) that plays ONE video for someone without an account, with
@@ -802,46 +842,6 @@ client; container/codec knowledge → server hint), never a per-library or per-k
 ### Out of scope for a TV client (deliberately)
 Sharing, owner-admin (channel visibility / invites; web punch-out), offline downloads, and **direct
 username/password login** (TV uses device-code pairing). See `docs/feature-platform-matrix.md`.
-
-## Monetization gate (paid native clients; client-local BY DESIGN)
-
-The unlock is deliberately **client + store only**: no license server, no server involvement, no server
-API. The self-hosted design has no central identity to key one on, and the GPL server stays fully free.
-This section exists because the constants are a cross-client contract (Swift/Kotlin can't share code);
-mirror them exactly. Implementations: `apple/MytViewKit/Sources/MytViewKit/PurchaseStore.swift`,
-`android/core/src/main/kotlin/com/mytview/core/billing/EntitlementStore.kt`.
-
-| Constant | Value | Notes |
-|---|---|---|
-| `PAID_CUTOFF` | **2026-11-01T00:00:00Z** (epoch `1793491200`) | One date, two roles: when charging starts AND the founder-grandfather cutoff. Comparison is strict `<` (an install exactly at the cutoff is not a founder). |
-| `TRIAL_DAYS` | **14** | Whole elapsed days from first launch; day 0 shows "14 days left". |
-| Apple product id | `com.mytview.app.unlock` | Non-consumable; one purchase covers iPhone + iPad + Apple TV (universal app). Permanent once used: never rename. |
-| Play product id | `full_unlock` | One-time product; covers phone + tablet + Google TV (one package). Permanent once used: never rename. |
-
-**States** (both platforms, same names): `unknown → founder | purchased | trial(daysLeft) | expired`.
-Resolution order, most-authoritative first: owned purchase → store-signed first-download evidence →
-local first-launch stamp. State only ever upgrades toward unlocked as better evidence loads.
-
-**Founder evidence per platform** (the deliberate asymmetry): Apple reads
-`AppTransaction.originalPurchaseDate` (Apple-signed: survives reinstall, new devices, and updating
-months after the cutoff), falling back to a Keychain first-launch stamp offline. Android has no signed
-equivalent: `PackageInfo.firstInstallTime` (survives updates) OR a persisted founder flag OR first
-launch before the cutoff; leaky-but-layered is the accepted trade-off, with Play promo codes as the
-manual net. First-launch-before-cutoff counts as founder everywhere (you can't run what you haven't
-downloaded).
-
-**What gates: playback session START only.** The gate sits on the Play action (the single play entry
-point per client); autoplay-next advances inside an already-running session and is deliberately NOT
-re-gated: an expired trial can finish its current binge chain but can't start a new one. Browse,
-search, pairing, and Settings never gate (the app must always demo itself, and review must always be
-able to reach the paywall). **Fail-open:** `unknown` (store unreachable) never blocks playback; only a
-positively expired trial does.
-
-**Purchase reachability:** the paywall is reachable from Settings in EVERY state; pre-cutoff that's
-how store review finds the IAP at all (nothing else surfaces it before Nov 1), and how founders tip.
-
-**Who never gates:** the web player (self-hosted, always free) and the Samsung TV (Tizen) client,
-free by design as the funnel; its Settings footer points at the paid mobile apps instead.
 
 ## Browse controls: count · genre · sort (PINNED 2026-08-18)
 

@@ -81,7 +81,7 @@
 							{/if}
 							{#if v.duration}
 								<span
-									class="absolute right-1 bottom-1 rounded bg-black/80 px-1 font-mono text-[9px] leading-tight text-neutral-100"
+									class="absolute right-1 bottom-1 rounded-sm bg-black/80 px-1 font-mono text-[9px] leading-tight text-neutral-100"
 									>{fmtDuration(v.duration)}</span
 								>
 							{/if}
@@ -105,7 +105,7 @@
 					href="/video/{encodeURIComponent(v.id)}"
 					class="flex gap-2.5 border-b border-line-soft p-2.5 last:border-b-0 hover:bg-base-300"
 				>
-					<div class="relative aspect-video w-24 shrink-0 self-start overflow-hidden rounded bg-base-300">
+					<div class="relative aspect-video w-24 shrink-0 self-start overflow-hidden rounded-sm bg-base-300">
 						{#if v.thumb_path}
 							<img
 								loading="lazy"
@@ -116,7 +116,7 @@
 						{/if}
 						{#if v.duration}
 							<span
-								class="absolute right-0.5 bottom-0.5 rounded bg-black/80 px-1 font-mono text-[9px] leading-tight text-neutral-100"
+								class="absolute right-0.5 bottom-0.5 rounded-sm bg-black/80 px-1 font-mono text-[9px] leading-tight text-neutral-100"
 								>{fmtDuration(v.duration)}</span
 							>
 						{/if}

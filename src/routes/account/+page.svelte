@@ -3,6 +3,8 @@
 	import { invalidateAll } from '$app/navigation';
 	import { onDestroy, onMount } from 'svelte';
 	import { hoverPreviewEnabled, setHoverPreview } from '$lib/hoverPreview';
+	import ThemePicker from '$lib/components/ThemePicker.svelte';
+	import LayoutPicker from '$lib/components/LayoutPicker.svelte';
 	import type { ActionData, PageData } from './$types';
 
 	let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -40,6 +42,28 @@
 		Signed in as <span class="text-base-content">{data.username}</span>{#if data.isOwner}
 			<span class="text-primary">· owner</span>{/if}
 	</p>
+
+	<h2 class="mt-8 mb-2 font-mono text-[11px] font-semibold tracking-widest text-faint uppercase">
+		Appearance
+	</h2>
+	<div class="rounded-xl border border-line bg-base-200 p-5">
+		<p class="mb-4 text-[13px] text-muted">
+			The colours MytView is drawn in on the web, and how its pages are arranged. Saved to your
+			account, so it follows you to every browser you sign in on. The apps keep their own look.
+		</p>
+		<ThemePicker
+			action="?/theme"
+			value={data.theme}
+			error={form && 'themeError' in form ? form.themeError : ''}
+		/>
+		<div class="mt-5 border-t border-line-soft pt-5">
+			<LayoutPicker
+				action="?/layout"
+				value={data.layout}
+				error={form && 'layoutError' in form ? form.layoutError : ''}
+			/>
+		</div>
+	</div>
 
 	<h2 class="mt-8 mb-2 font-mono text-[11px] font-semibold tracking-widest text-faint uppercase">
 		Subtitles
@@ -118,8 +142,10 @@
 		use:enhance
 		class="flex flex-col gap-3 rounded-xl border border-line bg-base-200 p-5"
 	>
-		{#if form?.error}<div class="font-mono text-xs text-error">{form.error}</div>{/if}
-		{#if form?.ok}
+		{#if form && 'error' in form}<div class="font-mono text-xs text-error">{form.error}</div>{/if}
+		<!-- Only the password action answers with `killed`: every other form on this page also
+		     answers "ok", and used to light this message up. -->
+		{#if form && 'killed' in form}
 			<div class="font-mono text-xs text-primary">
 				Password changed.{#if form.killed} Signed out {form.killed} other device{form.killed === 1
 						? ''

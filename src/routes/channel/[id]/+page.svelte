@@ -194,7 +194,7 @@
 	     linkified — the curated, host-allowlisted links are the support chips above (supportlinks.ts). -->
 	<div class="-mt-2 mb-6 max-w-[78ch]">
 		<div
-			class="leading-relaxed whitespace-pre-wrap text-[14px] text-neutral-300 {aboutOpen
+			class="leading-relaxed whitespace-pre-wrap text-[14px] text-base-content/90 {aboutOpen
 				? ''
 				: 'line-clamp-4'}"
 		>

@@ -6,11 +6,17 @@ import {
 	updateLibrary,
 	deleteLibrary,
 	moveLibrary,
+	setLibraryOrder,
+	getLibrary,
+	librariesTouching,
+	rereadAfterEdit,
 	normalizeLibraryPath,
 	libraryFolderExists,
 	type LibraryFormat
 } from '$lib/server/libraries';
-import { runScan } from '$lib/server/indexer';
+import { runScan, scanStatus } from '$lib/server/indexer';
+import { addSuggestedLibraries, type SuggestedPick } from '$lib/server/librarysuggest';
+import { afterFirstIndex } from '$lib/libraryHref';
 import { listLibraryMaps, getLink } from '$lib/server/federation';
 import { purgeLinkRows } from '$lib/server/fedsync';
 import { castImagesEnabled, setCastImages, CAST_IMAGE_HOSTS } from '$lib/server/credits';
@@ -49,8 +55,41 @@ export const actions: Actions = {
 		} catch {
 			return fail(400, { error: 'Another library already uses that folder.' }); // UNIQUE(path)
 		}
-		void runScan(true); // library set changed → FULL re-index (incremental skips already-indexed files)
+		// The new library is read, with any library whose folder overlaps its own (a file one of them
+		// indexed may now be the other's). The rest get the routine look for changes: seconds.
+		void runScan(librariesTouching([p.path]), { why: `library added: ${p.name}` });
 		return { ok: true };
+	},
+
+	// The suggestions card: add every folder the owner ticked, as named and typed in its row. One
+	// `pick` per ticked row holds the row's number; the row's fields are `path:<n>`, `name:<n>`,
+	// `format:<n>`. Rows stand alone (a bad one is reported, the others are added), then ONE scan.
+	addSuggested: async ({ request, locals }) => {
+		if (!isOwner(locals.user)) throw error(403);
+		const data = await request.formData();
+		const picks: SuggestedPick[] = data.getAll('pick').map((n) => ({
+			path: String(data.get(`path:${n}`) ?? ''),
+			name: String(data.get(`name:${n}`) ?? ''),
+			format: String(data.get(`format:${n}`) ?? ''),
+			showInRecent: data.get(`recent:${n}`) != null // a checkbox: sent only when ticked
+		}));
+		if (!picks.length) return fail(400, { error: 'Tick at least one folder to add.' });
+		const had = new Set(listLibraries().map((l) => l.id));
+		const { added, errors } = addSuggestedLibraries(picks);
+		const seq = scanStatus().seq; // before the scan: it moves when that scan has indexed something
+		if (added.length) {
+			// Like `add`: the new libraries are read, with whatever overlaps them.
+			const fresh = listLibraries().filter((l) => !had.has(l.id));
+			void runScan(librariesTouching(fresh.map((l) => l.path)), { why: `libraries added: ${added.join(', ')}` });
+		}
+		if (!added.length) return fail(400, { error: errors.join(' ') });
+		// These are the server's first libraries: the page takes the owner on when the index is
+		// done, to Recent, or to the first library when none of them shows in Recent (`then`).
+		// `seq` lets the page tell "done" without having seen the scan run: a small library is
+		// indexed between two of its polls.
+		const all = listLibraries();
+		const then = all.length === added.length ? { ...afterFirstIndex(all), seq } : null;
+		return { ok: true, addedSuggested: added, suggestErrors: errors, then };
 	},
 
 	update: async ({ request, locals }) => {
@@ -60,6 +99,7 @@ export const actions: Actions = {
 		if (!Number.isInteger(id) || id <= 0) return fail(400, { error: 'Bad library id.' });
 		const p = parseForm(data);
 		if ('error' in p) return fail(400, { error: p.error });
+		const before = getLibrary(id);
 		try {
 			updateLibrary(id, p.name, p.path, p.format, p.newPrivate, p.showInRecent);
 		} catch (e) {
@@ -71,8 +111,12 @@ export const actions: Actions = {
 						: 'Another library already uses that folder.'
 			});
 		}
-		void runScan(true); // folder/format may have changed → FULL re-index so items re-assign
-		return { ok: true };
+		// Only what the edit can have changed is read again: a new folder or format re-reads this
+		// library (and those overlapping it), a renamed movies library gets the routine scan, and a
+		// box ticked or unticked needs no scan at all (libraries.ts `rereadAfterEdit`).
+		const reread = rereadAfterEdit(before, getLibrary(id));
+		if (reread !== null) void runScan(reread, { why: `library edited: ${p.name}` });
+		return { ok: true, rescanned: reread !== null };
 	},
 
 	delete: async ({ request, locals }) => {
@@ -85,14 +129,29 @@ export const actions: Actions = {
 			const link = getLink(m.link_id);
 			if (link) purgeLinkRows(link.peer_prefix, id);
 		}
-		deleteLibrary(id); // removes the config; its channels/videos are pruned on the next scan
-		void runScan(true); // FULL re-index so the removed library's items are cleared + the rest re-settle
+		const gone = getLibrary(id);
+		deleteLibrary(id); // removes the config; its channels/videos are pruned by the scan below
+		// Its rows go because no library walks its folder any more. A library overlapping that folder
+		// is re-read (it may hold those files now); the rest get the routine look for changes. A
+		// list, even an empty one, is a scan asked for on purpose: it may prune down to nothing.
+		void runScan(librariesTouching([gone?.path]), { why: `library deleted: ${gone?.name ?? id}` });
 		return { ok: true };
 	},
 
-	// Reorder: one step up/down in the owner-defined display order. Pure display state — every
-	// surface (web tabs, /api/v1/libraries → TV tab promotion, pickers) reads the same order, so
-	// no rescan is needed.
+	// Reorder, a card dropped in its new place: the whole order, as ids. Pure display state: every
+	// surface (web tabs, /api/v1/libraries → TV tab promotion, pickers) reads the same order, so no
+	// rescan is needed.
+	reorder: async ({ request, locals }) => {
+		if (!isOwner(locals.user)) throw error(403);
+		const ids = String((await request.formData()).get('order') ?? '')
+			.split(',')
+			.map(Number);
+		if (!ids.length || ids.some((id) => !Number.isInteger(id) || id <= 0)) return fail(400, { error: 'Bad order.' });
+		setLibraryOrder(ids);
+		return { ok: true };
+	},
+
+	// Reorder, one step up or down (the arrow keys on a card's handle).
 	move: async ({ request, locals }) => {
 		if (!isOwner(locals.user)) throw error(403);
 		const data = await request.formData();
@@ -110,7 +169,7 @@ export const actions: Actions = {
 	// re-assigns already-indexed files instead of skipping them by mtime. No-op if one's running.
 	scan: async ({ locals }) => {
 		if (!isOwner(locals.user)) throw error(403);
-		void runScan(true);
+		void runScan(true, { why: 'Scan now on the Libraries page' });
 		return { scanned: true };
 	},
 

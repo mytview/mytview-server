@@ -31,6 +31,15 @@ function int(value: string | undefined, fallback: number): number {
 	return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
+// Set by the MytView Desktop app when it starts this server (desktop/src/server.rs). The server
+// behaves the same either way; a backup says where it was made (backup.ts).
+export const INSIDE_DESKTOP = bool(env.MYTVIEW_DESKTOP, false);
+// Inside MytView Desktop the owner starts as an account the app made, with a password nobody was
+// ever shown, until the person chooses a name and a password ("Share on My Network"); the app
+// then says "own". A backup carries it, because a restore of an app-made owner on another server
+// has to ask for a password.
+export const APP_MADE_OWNER = INSIDE_DESKTOP && env.MYTVIEW_DESKTOP_OWNER !== 'own';
+
 // Root of the media library. Read-only; this app never writes here.
 export const MEDIA_ROOT = resolve(env.MEDIA_ROOT ?? '/mnt/media/videos');
 

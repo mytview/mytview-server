@@ -1,8 +1,16 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { onMount } from 'svelte';
+	import { hostServersUrl } from '$lib/host';
 	import type { ActionData, PageData } from './$types';
 
 	let { data, form }: { data: PageData; form: ActionData } = $props();
+
+	// Inside MytView Desktop's window: the way back to the app's list of servers (lib/host.ts).
+	let hostServers = $state<string | null>(null);
+	onMount(() => {
+		hostServers = hostServersUrl();
+	});
 </script>
 
 <svelte:head><title>Sign in · MytView</title></svelte:head>
@@ -37,4 +45,13 @@
 			Create an account
 		</a>
 	</form>
+	{#if hostServers}
+		<a
+			href={hostServers}
+			rel="external"
+			class="mt-4 block text-center font-mono text-xs text-muted hover:text-base-content"
+		>
+			Switch server…
+		</a>
+	{/if}
 </div>

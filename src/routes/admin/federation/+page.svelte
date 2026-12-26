@@ -158,7 +158,7 @@
 				channel{link.sharedChannels === 1 ? '' : 's'} shared · last seen {fmtWhen(link.lastSeenAt)}
 			</span>
 			<span
-				class="font-mono text-xs {link.streamingNow > 0 ? 'text-sky-300' : 'text-faint'}"
+				class="font-mono text-xs {link.streamingNow > 0 ? 'text-info' : 'text-faint'}"
 				title="Concurrent streams right now · plays ≈ playback starts · volume is a served-bytes estimate"
 			>
 				▶ {link.streamingNow}{link.maxStreams ? `/${link.maxStreams}` : ''} now · today

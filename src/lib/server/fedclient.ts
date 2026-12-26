@@ -9,6 +9,7 @@
  */
 import { fedIdParts, linkByPrefix, type FedLink } from './federation';
 import type { FedCatalogChannel, FedCatalogLibrary, FedVideoExport } from './fedserve';
+import { onStateReplaced } from './state';
 
 export type FedFailureKind = 'network' | 'auth' | 'http';
 
@@ -124,6 +125,11 @@ export async function fedUrls(link: FedLink, remoteVideoId: string): Promise<Fed
  *  background sync to self-heal the mirror). */
 const _urlCache = new Map<string, { abs: FedPlaybackUrls; exp: number }>();
 const _urlInflight = new Map<string, Promise<FedPlaybackUrls>>();
+// A restore (backup.ts) can replace the link an id belongs to: ask the peer again.
+onStateReplaced(() => {
+	_urlCache.clear();
+	_urlInflight.clear();
+});
 export async function fedPlaybackUrls(fedVideoId: string): Promise<FedPlaybackUrls> {
 	const hit = _urlCache.get(fedVideoId);
 	if (hit && hit.exp > Date.now()) return hit.abs;

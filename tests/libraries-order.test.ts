@@ -34,7 +34,7 @@ const env = tempEnv();
 	d.close();
 }
 
-const { listLibraries, addLibrary, moveLibrary, resolveLibraries } = await import(
+const { listLibraries, addLibrary, moveLibrary, setLibraryOrder, resolveLibraries } = await import(
 	'../src/lib/server/libraries'
 );
 
@@ -69,5 +69,22 @@ describe('library ordering', () => {
 		moveLibrary(last.id, 'down');
 		moveLibrary(9999, 'up'); // unknown id
 		expect(names()).toEqual(['Zeta', 'Beta', 'Alpha', 'Mid']);
+	});
+
+	// A card dropped in its new place on /admin/libraries sends the whole order.
+	it('takes a whole new order, and both reads agree', () => {
+		const id = (name: string) => listLibraries().find((l) => l.name === name)!.id;
+		setLibraryOrder([id('Mid'), id('Alpha'), id('Zeta'), id('Beta')]);
+		expect(names()).toEqual(['Mid', 'Alpha', 'Zeta', 'Beta']);
+		expect(resolveLibraries().map((l) => l.name)).toEqual(['Mid', 'Alpha', 'Zeta', 'Beta']);
+	});
+
+	it('an order made before a library was added or deleted still does the sensible thing', () => {
+		const id = (name: string) => listLibraries().find((l) => l.name === name)!.id;
+		// Unknown ids and repeats are ignored; a library the list leaves out keeps its place after it.
+		setLibraryOrder([id('Beta'), 9999, id('Beta'), id('Zeta')]);
+		expect(names()).toEqual(['Beta', 'Zeta', 'Mid', 'Alpha']);
+		addLibrary('Late', 'l', 'series', false);
+		expect(names()).toEqual(['Beta', 'Zeta', 'Mid', 'Alpha', 'Late']); // still appended at the end
 	});
 });

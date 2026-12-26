@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick, untrack } from 'svelte';
+	import { watchForStuck } from '$lib/stuckVideo';
 	import { goto, invalidateAll } from '$app/navigation';
 	import { fmtDuration } from '$lib/format';
 	import { noteWatch } from '$lib/watchStore';
@@ -350,8 +351,30 @@
 			videoEl?.load(); // onLoaded seeks to retryFromPos + resumes
 			return;
 		}
+		failOpen();
+	}
+	/** The original cannot be played here: the live stream when this server has one, else say so. */
+	function failOpen() {
 		if (hlsEnabled) return void switchToHls(); // live transcode → starts in seconds, no prompt
 		codecFail = true; // no fallback on this server (HLS disabled) → honest error
+	}
+	// A file the browser reads but cannot decode, without raising the MediaError that onError waits
+	// for (AV1 in Safari on a Mac with no AV1 hardware: `$lib/stuckVideo`). Watched from the moment the
+	// original's metadata loads until a frame plays; the same fallback as a decode error.
+	let stopStuckWatch: (() => void) | null = null;
+	function endStuckWatch() {
+		stopStuckWatch?.();
+		stopStuckWatch = null;
+	}
+	function beginStuckWatch() {
+		endStuckWatch();
+		if (!videoEl || onHls || hasPlayed) return;
+		stopStuckWatch = watchForStuck(videoEl, () => {
+			stopStuckWatch = null;
+			if (onHls || hasPlayed) return;
+			console.warn('[mytview] the file is buffered but nothing can be decoded from it: falling back');
+			failOpen();
+		});
 	}
 	// Live HLS fallback: starts in SECONDS. Safari plays the playlist natively via the src attribute;
 	// everywhere else hls.js drives it over MSE. The ONLY fallback tier (the whole-file compat copy was
@@ -436,6 +459,7 @@
 	// fresh recovery budget is due for a later, unrelated glitch. Also records that a frame actually decoded.
 	function onPlaying() {
 		hasPlayed = true;
+		endStuckWatch();
 		codecFail = false;
 		hlsFailed = false;
 		hlsRecoveries = 0;
@@ -468,6 +492,7 @@
 	function onLoaded() {
 		restoreSubChoice();
 		videoEl?.textTracks?.addEventListener?.('change', onTrackChange);
+		beginStuckWatch(); // a no-op on the live stream and once a frame has played
 		// Recovering from a mid-playback decode error: seek back to where it failed and resume — not the
 		// resume point, and no "resumed at" chrome (the user never left).
 		if (retryFromPos >= 0 && videoEl) {
@@ -682,6 +707,7 @@
 	});
 	onDestroy(() => {
 		clearTimer();
+		endStuckWatch();
 		teardownHls(); // stop + free the hls.js instance (MSE path) if we were on the live HLS stream
 		saveNow();
 		releaseWakeLock(); // don't leave the screen pinned awake after leaving the player
@@ -779,7 +805,7 @@
 						}}
 						class="flex gap-2.5 rounded-lg border border-line bg-base-200 p-2 text-left hover:border-primary/60"
 					>
-						<div class="relative aspect-video w-28 shrink-0 overflow-hidden rounded bg-base-300">
+						<div class="relative aspect-video w-28 shrink-0 overflow-hidden rounded-sm bg-base-300">
 							{#if next.thumb_path}
 								<img
 									src="/thumb/{encodeURIComponent(next.id)}"

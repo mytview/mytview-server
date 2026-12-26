@@ -140,6 +140,67 @@ export function moveLibrary(id: number, dir: 'up' | 'down'): void {
 	})();
 }
 
+/** Put the libraries in exactly this order (what a drag on /admin/libraries ends with). Ids that
+ *  are not libraries are ignored and libraries the list leaves out keep their place after it, so a
+ *  list made a moment before a library was added or deleted still does the sensible thing. */
+export function setLibraryOrder(ids: readonly number[]): void {
+	const d = stateDb();
+	d.transaction(() => {
+		const current = (
+			d.prepare('SELECT id FROM libraries ORDER BY COALESCE(sort_order, id), id').all() as { id: number }[]
+		).map((r) => r.id);
+		const known = new Set(current);
+		const wanted = [...new Set(ids)].filter((id) => known.has(id));
+		const placed = new Set(wanted);
+		const set = d.prepare('UPDATE libraries SET sort_order = ? WHERE id = ?');
+		[...wanted, ...current.filter((id) => !placed.has(id))].forEach((id, idx) => set.run(idx + 1, id));
+	})();
+}
+
+/**
+ * What a scan re-reads (indexer.ts `scan`). `false`: only the files that changed since they were
+ * indexed, the routine scan. `true`: every item of every library. A list of library ids: every item
+ * of THOSE libraries, and of the others only what changed.
+ *
+ * The list is what a library added, edited or deleted asks for. Before it existed every such change
+ * re-read every library, which on the owner's disk is two minutes and 11 GB of metadata files for
+ * unticking a box on one of them (2026-12-24).
+ */
+export type Reread = boolean | readonly number[];
+
+/**
+ * The libraries whose rows a change to these folders can alter: every library whose own folder is
+ * one of them, holds one of them, or lies inside one of them. Folders that do not overlap cannot
+ * share a file, so the other libraries need no re-reading. An overlapping one does: a file it
+ * indexed may now belong to the other library (or the reverse), and the routine scan would skip
+ * that file as unchanged and leave its row saying what it said before.
+ */
+export function librariesTouching(folders: readonly (string | null | undefined)[]): number[] {
+	const given = folders.filter((f): f is string => f != null);
+	const holds = (outer: string, inner: string): boolean =>
+		outer === '' || inner === outer || inner.startsWith(outer + path.sep);
+	return listLibraries()
+		.filter((l) => l.path != null && given.some((f) => holds(f, l.path!) || holds(l.path!, f)))
+		.map((l) => l.id);
+}
+
+/**
+ * The scan an EDIT of one library calls for, or null when it calls for none.
+ *  - Its folder or format changed: it is re-read, with every library overlapping the old or the
+ *    new folder.
+ *  - Only the name of a movies library changed: a routine scan, which is what writes the name onto
+ *    the collection's tile (indexMovies; the only place the index holds a library's name).
+ *  - Anything else (the name of another kind of library, the privacy default for new items, "show
+ *    in Recent"): nothing. Those are read when they are used, not stored in the index.
+ */
+export function rereadAfterEdit(before: LibraryConfig | null, after: LibraryConfig | null): Reread | null {
+	if (!before || !after || after.virtual) return null;
+	if (before.path !== after.path || before.format !== after.format) {
+		return librariesTouching([before.path, after.path]);
+	}
+	return after.format === 'movies' && before.name !== after.name ? false : null;
+}
+
 /** Normalise a user-entered folder to a clean MEDIA_ROOT-relative path, or null if it escapes. */
 export function normalizeLibraryPath(input: string): string | null {
 	const trimmed = input.trim().replace(/^\/+/, ''); // treat as relative even if they type a leading /

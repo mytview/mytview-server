@@ -6,8 +6,9 @@
 
 MytView does one job: it shows the video library on your own disks, quickly, to the people you
 share it with. No streaming catalogue, no rentals, no "discover" tab, no ads, no account with
-anybody's cloud. It runs as one container on a NAS or home server, and you watch in a browser or in
-the apps for iPhone, iPad, Apple TV, Android, Google TV and Samsung TV.
+anybody's cloud. It runs as one container on a NAS or home server, or as
+[one app on a Mac](https://mytview.com/docs/desktop/), and you watch in a browser or in the apps
+for iPhone, iPad, Apple TV, Android, Google TV and Samsung TV.
 
 <p align="center">
   <img src="docs/screenshots/web-hero.jpg" width="820" alt="The web app: the Recent feed of a library, with the main features called out" />
@@ -54,6 +55,8 @@ Run `docker compose up -d`, then open **http://your-host:8700**:
 
 Other ways to install:
 
+- **On a Mac, without Docker:** [MytView Desktop](https://mytview.com/docs/desktop/) is this
+  server and a window to watch it in, as one app. Its source is in [`desktop/`](desktop/).
 - **Unraid:** search `MytView` in Community Applications.
 - **Synology, TrueNAS, CasaOS, OpenMediaVault:** see the [install guide](https://mytview.com/docs/install/).
 - **Intel iGPU for transcoding:** add the override file,
@@ -107,11 +110,10 @@ closed-source products by the same author:
 - **iPhone, iPad, Apple TV:** [App Store](https://apps.apple.com/app/id6790113115)
 - **Android phone, tablet, Google TV:** [Google Play](https://play.google.com/store/apps/details?id=com.mytview.app),
   an open beta, no invite needed
-- **Samsung TV:** free, and in review for the Samsung store. Until it is listed, you can
+- **Samsung TV:** in review for the Samsung store. Until it is listed, you can
   [build it from source and sideload it](https://github.com/mytview/mytview-tizen).
 
-The apps start with a 14-day free trial, then a small one-time purchase per store, with no
-subscription. An app installed before 1 November 2026 stays free forever, with nothing to claim.
+The apps are free.
 
 <p align="center">
   <img src="docs/screenshots/iphone-recent.jpg" width="196" alt="Recent feed on iPhone" />

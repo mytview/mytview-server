@@ -26,7 +26,7 @@
 				<div class="flex items-center gap-2">
 					<span class="line-clamp-1 text-sm font-medium">{s.label}</span>
 					{#if s.current}
-						<span class="rounded bg-primary/15 px-1.5 py-0.5 font-mono text-[10px] text-primary"
+						<span class="rounded-sm bg-primary/15 px-1.5 py-0.5 font-mono text-[10px] text-primary"
 							>THIS DEVICE</span
 						>
 					{/if}
@@ -39,7 +39,7 @@
 				<form method="POST" action="?/revoke">
 					<input type="hidden" name="id" value={s.id} />
 					<button
-						class="shrink-0 rounded-lg border border-line px-2.5 py-1.5 font-mono text-[11px] text-muted transition-colors hover:border-red-400/60 hover:text-red-400"
+						class="shrink-0 rounded-lg border border-line px-2.5 py-1.5 font-mono text-[11px] text-muted transition-colors hover:border-error/60 hover:text-error"
 					>
 						Revoke
 					</button>
@@ -52,7 +52,7 @@
 {#if data.sessions.length > 1}
 	<form method="POST" action="?/revokeOthers" class="mt-5">
 		<button
-			class="rounded-lg border border-line px-3 py-2 text-sm text-muted transition-colors hover:border-red-400/60 hover:text-red-400"
+			class="rounded-lg border border-line px-3 py-2 text-sm text-muted transition-colors hover:border-error/60 hover:text-error"
 		>
 			Sign out all other devices
 		</button>

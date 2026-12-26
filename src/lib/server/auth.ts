@@ -63,6 +63,20 @@ export async function setPassword(userId: number, newPassword: string): Promise<
 		.run(await hashPassword(newPassword), userId);
 }
 
+/** Rename an account, replace its password, or both, in one step (all of it or none). Callers
+ *  check who is asking and that the name is free first; the UNIQUE NOCASE column is the backstop. */
+export async function setCredentials(
+	userId: number,
+	next: { username?: string; password?: string }
+): Promise<void> {
+	const hash = next.password != null ? await hashPassword(next.password) : null;
+	const d = stateDb();
+	d.transaction(() => {
+		if (next.username != null) d.prepare('UPDATE users SET username = ? WHERE id = ?').run(next.username, userId);
+		if (hash != null) d.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, userId);
+	})();
+}
+
 export function findUser(username: string):
 	| { id: number; username: string; password_hash: string; deactivated_at: number | null }
 	| undefined {

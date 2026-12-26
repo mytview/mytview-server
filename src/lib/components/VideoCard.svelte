@@ -170,14 +170,14 @@
 		{/if}
 		{#if video.duration && !previewPlaying}
 			<span
-				class="absolute right-1.5 bottom-1.5 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[11px] leading-none text-neutral-100"
+				class="absolute right-1.5 bottom-1.5 rounded-sm bg-black/80 px-1.5 py-0.5 font-mono text-[11px] leading-none text-neutral-100"
 			>
 				{fmtDuration(video.duration)}
 			</span>
 		{/if}
 		{#if watched}
 			<span
-				class="absolute top-1.5 left-1.5 rounded bg-primary/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-primary-content"
+				class="absolute top-1.5 left-1.5 rounded-sm bg-primary/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-primary-content"
 				>watched</span
 			>
 		{:else if progress > 1}

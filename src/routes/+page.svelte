@@ -40,7 +40,7 @@
 			<a href={toggleHref} class="text-primary hover:underline">show watched</a>
 		</div>
 	{:else}
-		<IndexingOrEmpty q={data.q} isOwner={data.isOwner} />
+		<IndexingOrEmpty q={data.q} isOwner={data.isOwner} recent libraries={data.libraries} />
 	{/if}
 {:else}
 	{#key `${data.q}:${data.showWatched}`}

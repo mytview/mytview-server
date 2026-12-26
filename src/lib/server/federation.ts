@@ -6,7 +6,7 @@
  * the sharer HTTP surface lives in fedserve.ts + routes/api/fed/*, the consumer sync in fedsync.ts.
  */
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { stateDb, appMetaGet, appMetaSet } from './state';
+import { stateDb, appMetaGet, appMetaSet, onStateReplaced } from './state';
 import { EXTERNAL_URL, ORIGIN_SET } from './config';
 import { externalOrigin } from './origin';
 import type { LibraryFormat } from './libraries';
@@ -18,6 +18,8 @@ import { getLibrary } from './libraries';
  *  Peers key the mirrored-id namespace off it, so it must never change once minted: unlink +
  *  re-pair against the same server regenerates identical `fed:` ids and watch state survives. */
 let _serverId: string | null = null;
+// A restored backup brings its server's identity with it (backup.ts): read it again.
+onStateReplaced(() => (_serverId = null));
 export function serverId(): string {
 	if (_serverId) return _serverId;
 	const d = stateDb();

@@ -11,7 +11,7 @@
  * Ceremonies are in-memory (a server restart just means "start the link again"). ALL token
  * acquisition lives here so Plex's in-progress JWT migration is contained to one file.
  */
-import { stateDb, appMetaGet, appMetaSet } from './state';
+import { stateDb, appMetaGet, appMetaSet, onStateReplaced } from './state';
 import { serverId } from './federation';
 import {
 	createPin,
@@ -91,6 +91,8 @@ interface PendingInternal extends PendingLink {
 
 const pending = new Map<number, PendingInternal>();
 let timer: ReturnType<typeof setInterval> | null = null;
+// Keyed by user id, and a restore (backup.ts) replaces the accounts: a linking in progress is dropped.
+onStateReplaced(() => pending.clear());
 // 3s per the plexapi/Overseerr norm (1s is aggressive against plex.tv); fast under vitest.
 const POLL_MS = process.env.VITEST ? 100 : 3000;
 

@@ -6,3 +6,7 @@ build/
 *.db-shm
 *.db-wal
 .DS_Store
+# MytView Desktop: what its package script downloads, builds and assembles
+desktop/vendor/
+desktop/target/
+desktop/dist/

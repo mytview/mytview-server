@@ -65,6 +65,12 @@
 			<a href="/login" class="text-center font-mono text-xs text-muted hover:text-base-content">
 				Already have an account? Sign in
 			</a>
+			{#if data.bootstrap}
+				<!-- The other way to start a server: with what another one had (lib/server/backup.ts). -->
+				<a href="/restore" class="text-center font-mono text-xs text-muted hover:text-base-content">
+					Moving from another MytView server? Restore a backup
+				</a>
+			{/if}
 		</form>
 	{/if}
 </div>

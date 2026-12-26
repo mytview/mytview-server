@@ -3,6 +3,10 @@
 	import { onMount, type Snippet } from 'svelte';
 	import { page } from '$app/state';
 	import { goto, invalidateAll } from '$app/navigation';
+	import { enhance } from '$app/forms';
+	import { libraryHref } from '$lib/libraryHref';
+	import { LAYOUT_OPTIONS, type Nav } from '$lib/layoutOptions';
+	import { hostServersUrl } from '$lib/host';
 	import type { LayoutData } from './$types';
 
 	let { data, children }: { data: LayoutData; children: Snippet } = $props();
@@ -32,6 +36,16 @@
 	const channelsActive = $derived(path === '/channels' || path.startsWith('/channel/'));
 	// Per-library nav: the ?library id currently shown (string form, for cheap comparison), or null.
 	const currentLib = $derived(path === '/channels' ? page.url.searchParams.get('library') : null);
+	// A movies library has no ?library page: its link is its poster wall, so that is where it is "on".
+	const wall = $derived.by(() => {
+		try {
+			return decodeURIComponent(path).match(/^\/channel\/movies:(\d+)$/)?.[1] ?? null;
+		} catch {
+			return null;
+		}
+	});
+	const libOn = (lib: { id: number; format: string }) =>
+		(lib.format === 'movies' ? wall : currentLib) === String(lib.id);
 
 	// Avatar monogram: initials from the username (up to two word-parts), fallback "?".
 	const initials = $derived(
@@ -43,6 +57,28 @@
 			.join('')
 			.toUpperCase() || '?'
 	);
+
+	// The menu's place (layout option "nav"): across the top, or at the side, open or collapsed. The
+	// collapse button saves the choice to the account like every other appearance setting; `navAsked`
+	// is what was just clicked, shown at once while the save is on its way.
+	let navAsked = $state<Nav | null>(null);
+	const nav = $derived(navAsked ?? data.layout.nav);
+
+	// The server drew the page shell in this viewer's theme and layout (hooks + appearance.ts). Keep
+	// it in step when an answer changes without a page load: signing in or out, picking another
+	// theme, moving the menu.
+	$effect(() => {
+		const root = document.documentElement;
+		root.dataset.theme = data.theme;
+		for (const o of LAYOUT_OPTIONS) root.dataset[o.id] = o.id === 'nav' ? nav : data.layout[o.id];
+	});
+
+	// Inside MytView Desktop's window the app says where another server is picked (lib/host.ts).
+	// Read in the browser only: a browser has no host, and the server never draws this.
+	let hostServers = $state<string | null>(null);
+	onMount(() => {
+		hostServers = hostServersUrl();
+	});
 
 	// Account/actions dropdown — closes on navigation.
 	let menuOpen = $state(false);
@@ -183,14 +219,78 @@
 		>
 	{/snippet}
 
+	<!-- The few pictures the side menu needs, drawn here: one per kind of library, so two kinds are
+	     told apart at a glance when the menu is collapsed. -->
+	{#snippet glyph(kind: 'menu' | 'recent' | 'channels' | 'series' | 'movies' | 'library')}
+		<svg
+			viewBox="0 0 24 24"
+			class="h-5 w-5 flex-none"
+			fill="none"
+			stroke="currentColor"
+			stroke-width="1.7"
+			stroke-linecap="round"
+			stroke-linejoin="round"
+			aria-hidden="true"
+		>
+			{#if kind === 'menu'}
+				<path d="M4 7h16M4 12h16M4 17h16" />
+			{:else if kind === 'recent'}
+				<circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" />
+			{:else if kind === 'channels'}
+				<rect x="3.5" y="5.5" width="17" height="13" rx="2.5" /><path d="M10.5 9.5v5l4-2.5z" />
+			{:else if kind === 'series'}
+				<rect x="3.5" y="7.5" width="17" height="11.5" rx="2" /><path d="M8.5 3.5 12 7l3.5-3.5" />
+			{:else if kind === 'movies'}
+				<rect x="4" y="4" width="16" height="16" rx="2" /><path
+					d="M8 4v16M16 4v16M4 9h4M4 15h4M16 9h4M16 15h4"
+				/>
+			{:else}
+				<rect x="4" y="4" width="6.5" height="6.5" rx="1" /><rect x="13.5" y="4" width="6.5" height="6.5" rx="1" /><rect
+					x="4"
+					y="13.5"
+					width="6.5"
+					height="6.5"
+					rx="1"
+				/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1" />
+			{/if}
+		</svg>
+	{/snippet}
+
 	<header
 		class="sticky top-0 z-20 flex min-h-14 items-center gap-2 border-b border-line bg-base-100/90 px-4 pt-[env(safe-area-inset-top)] backdrop-blur-md sm:gap-4 sm:px-[22px]"
 	>
+		{#if nav !== 'top'}
+			<!-- The side menu's collapse button. Shown with the side menu (app.css decides: wide screens,
+			     not in theater mode). It posts the choice to the account, from whichever page this is. -->
+			<form
+				method="POST"
+				action="/account?/layout"
+				class="side-toggle -ml-1.5 shrink-0"
+				use:enhance={({ formData }) => {
+					navAsked = formData.get('nav') as Nav;
+					return async ({ update }) => {
+						await update({ reset: false });
+						navAsked = null;
+					};
+				}}
+			>
+				<input type="hidden" name="nav" value={nav === 'rail' ? 'side' : 'rail'} />
+				<button
+					aria-label={nav === 'rail' ? 'Open the menu' : 'Collapse the menu'}
+					aria-expanded={nav === 'side'}
+					aria-controls="side-nav"
+					class="flex h-9 w-9 items-center justify-center rounded-full text-muted transition-colors hover:bg-base-200 hover:text-base-content"
+				>
+					{@render glyph('menu')}
+				</button>
+			</form>
+		{/if}
+
 		<a href="/" class="shrink-0">
 			<img src="/logo.png" alt="MytView" class="h-7 w-auto" />
 		</a>
 
-		<nav class="flex shrink-0 gap-0.5 sm:gap-1">
+		<nav class="top-nav flex shrink-0 gap-0.5 sm:gap-1" aria-label="Libraries">
 			<a
 				href="/"
 				class="rounded-md px-2 py-1.5 text-[13px] font-medium transition-colors hover:bg-base-200 sm:px-3 {recentActive
@@ -204,11 +304,8 @@
 				     a channels page listing a single tile would be a pointless hop. -->
 				{#each data.libraries as lib (lib.id)}
 					<a
-						href={lib.format === 'movies'
-							? `/channel/${encodeURIComponent('movies:' + lib.id)}`
-							: `/channels?library=${lib.id}`}
-						class="rounded-md px-2 py-1.5 text-[13px] font-medium capitalize transition-colors hover:bg-base-200 sm:px-3 {currentLib ===
-						String(lib.id)
+						href={libraryHref(lib)}
+						class="rounded-md px-2 py-1.5 text-[13px] font-medium capitalize transition-colors hover:bg-base-200 sm:px-3 {libOn(lib)
 							? 'text-base-content'
 							: 'text-muted'}">{lib.name}</a
 					>
@@ -306,6 +403,17 @@
 			>
 
 			<div class="border-t border-line-soft"></div>
+			{#if hostServers}
+				<!-- Only inside the desktop app's window: its own page lists the servers (lib/host.ts).
+				     rel="external": the address is the app's, not a page of this site. -->
+				<a
+					href={hostServers}
+					rel="external"
+					role="menuitem"
+					class="block px-3.5 py-2 font-mono text-xs text-muted hover:bg-base-300 hover:text-base-content"
+					>Switch server…</a
+				>
+			{/if}
 			<form method="POST" action="/logout">
 				<button
 					role="menuitem"
@@ -316,9 +424,36 @@
 		</div>
 	{/if}
 
-	<main class="wrap">
-		{@render children()}
-	</main>
+	<div class="shell">
+		{#if nav !== 'top'}
+			<!-- The menu at the side: the header's links again, as a column with a picture each. Drawn only
+			     for a viewer who chose it; app.css shows it on a wide screen and the header's links
+			     everywhere else, so exactly one of the two is ever on the page for a reader. -->
+			<nav id="side-nav" class="side-nav" aria-label="Libraries">
+				<a href="/" class="side-link" class:is-on={recentActive} aria-current={recentActive ? 'page' : undefined}>
+					{@render glyph('recent')}<span class="side-label">Recent</span>
+				</a>
+				{#each data.libraries as lib (lib.id)}
+					<a
+						href={libraryHref(lib)}
+						class="side-link"
+						class:is-on={libOn(lib)}
+						aria-current={libOn(lib) ? 'page' : undefined}
+						title={lib.name}
+					>
+						{@render glyph(lib.format)}<span class="side-label">{lib.name}</span>
+					</a>
+				{:else}
+					<a href="/channels" class="side-link" class:is-on={channelsActive} aria-current={channelsActive ? 'page' : undefined}>
+						{@render glyph('library')}<span class="side-label">Library</span>
+					</a>
+				{/each}
+			</nav>
+		{/if}
+		<main class="wrap">
+			{@render children()}
+		</main>
+	</div>
 
 	{#if toast}
 		<div

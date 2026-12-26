@@ -54,7 +54,7 @@
 	}
 
 	const miniBtn =
-		'rounded border border-line px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted transition-colors hover:border-primary/60 hover:text-base-content';
+		'rounded-sm border border-line px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted transition-colors hover:border-primary/60 hover:text-base-content';
 
 	// Sections start COLLAPSED — the library row (with its whole-library share) is the overview;
 	// expand a section for per-channel detail. An active search/filter/focus force-expands so a
@@ -91,7 +91,7 @@
 <h1 class="mb-1 text-xl font-bold">Sharing</h1>
 <p class="mb-5 max-w-[70ch] text-[13px] leading-relaxed text-muted">
 	Who sees what — your <span class="text-base-content">users</span> and any
-	<span class="text-sky-300">⇄ federated servers</span>. Public channels are visible to every user;
+	<span class="text-info">⇄ federated servers</span>. Public channels are visible to every user;
 	mark one <span class="text-base-content">private</span> and tick who it's shared with. Federated
 	servers get nothing until ticked — use a library row's
 	<span class="text-base-content">whole</span> toggle to share everything in it, current and future,
@@ -206,7 +206,7 @@
 					     the rows; the whole-library toggle lives on each library's section header. -->
 					<div class="flex w-20 shrink-0 flex-col items-center gap-1">
 						<span
-							class="max-w-full truncate font-mono text-[11px] text-sky-300"
+							class="max-w-full truncate font-mono text-[11px] text-info"
 							title="Federated server “{link.name}” — sharing is allow-list: nothing is shared until ticked"
 							>⇄ {link.name}</span
 						>
@@ -248,7 +248,7 @@
 									<input type="hidden" name="libraryId" value={g.id} />
 									<input type="hidden" name="on" value={whole ? '0' : '1'} />
 									<button
-										class="{miniBtn} {whole ? 'border-sky-400/60 text-sky-300' : ''}"
+										class="{miniBtn} {whole ? 'border-info/60 text-info' : ''}"
 										title="Share the WHOLE {g.name} library with {link.name} — everything in it now and in the future"
 										>{whole ? 'whole ✓' : 'whole'}</button
 									>

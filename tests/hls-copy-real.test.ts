@@ -42,6 +42,10 @@ let user: { id: number; username: string };
 /** The source's video packets (pts, sorted) and keyframes (pts, file order), read independently of the server. */
 let srcPts: number[] = [];
 let srcKeys: number[] = [];
+/** Where ffprobe says the file starts. NOT a constant: for the same file ffprobe 7.1 answers with
+ *  the audio's priming frame (-0.023) and ffprobe 8 with 0. The server's scan stores what its
+ *  ffprobe says, so a scan planted by a test has to carry the same answer. */
+let srcStart = 0;
 const work = path.join(env.base, 'probe');
 
 const probe = (args: string[]) => execFileSync('ffprobe', ['-v', 'error', ...args], { encoding: 'utf8', maxBuffer: 64 << 20 });
@@ -78,6 +82,7 @@ beforeAll(async () => {
 	srcPts = videoPts(sample);
 	srcKeys = probe(['-select_streams', 'V:0', '-show_entries', 'packet=pts_time,flags', '-of', 'csv=p=0', sample])
 		.split('\n').filter((l) => l.includes('K')).map((l) => Number(l.split(',')[0]));
+	srcStart = Number(probe(['-show_entries', 'format=start_time', '-of', 'csv=p=0', sample]).trim()) || 0;
 });
 afterAll(() => env.cleanup());
 
@@ -200,7 +205,7 @@ describe.skipIf(!haveFfmpeg)('stream copy of an irregular-GOP file, real ffmpeg'
 		const lag = 2 / 24;
 		writeFileSync(
 			path.join(dir, crypto.createHash('sha1').update('v2|' + key).digest('hex') + '.json'),
-			JSON.stringify({ keys, dts: keys.map((k, i) => (i ? k - lag : null)), end: srcPts[srcPts.length - 1], tb: [1, 1000], start: 0 })
+			JSON.stringify({ keys, dts: keys.map((k, i) => (i ? k - lag : null)), end: srcPts[srcPts.length - 1], tb: [1, 1000], start: srcStart })
 		);
 		expect(await copyEligible(id, null)).toBe(true);
 		const p = await mint(id, fmp4);

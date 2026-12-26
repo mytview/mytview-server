@@ -1,5 +1,6 @@
 import { error, json } from '@sveltejs/kit';
-import { scanStatus } from '$lib/server/indexer';
+import { publicProgress, scanStatus } from '$lib/server/indexer';
+import { isOwner } from '$lib/server/visibility';
 import { libraryCounts } from '$lib/server/queries';
 import { hlsEnabled, hlsStatus } from '$lib/server/hls';
 import { BUILD_SHA, SERVER_VERSION } from '$lib/server/config';
@@ -35,7 +36,9 @@ export const GET: RequestHandler = ({ locals }) => {
 		error: s.error,
 		// Live scan progress ({library, videos, indexed} | null) — feedback while indexing runs, so
 		// first boot / a just-added library reads as "working on it", never as broken-empty.
-		progress: s.progress,
+		// The OWNER also gets `libraries` (contract §status): every library of the scan and how far
+		// along each is. It names libraries an account may have no access to, so nobody else does.
+		progress: isOwner(locals.user) ? s.progress : publicProgress(s.progress),
 		// Completed-scan counter (bumps only when a scan CHANGED the index): clients re-fetch their
 		// cached lists/nav when it moves — catches even scans faster than their poll interval.
 		seq: s.seq,

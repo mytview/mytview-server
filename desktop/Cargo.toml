@@ -1,0 +1,37 @@
+[package]
+name = "mytview-desktop"
+version = "0.1.0"
+description = "MytView Desktop: runs the MytView server on a desktop computer and shows it in a window"
+publish = false
+edition = "2024"
+
+[dependencies]
+getrandom = "0.4.4"
+libc = "0.2.192"
+png = "0.18.1"
+rfd = "0.18.0"
+serde_json = "1.0.157"
+tao = "0.38.0"
+tray-icon = "0.29.0"
+# The app's window (src/window.rs) draws MytView with the web view the system already has.
+wry = { version = "0.58.2", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# For talking to Sparkle (src/updates.rs) and for asking macOS which app this is (src/config.rs).
+# Nothing new is downloaded: the window and menu libraries above are built on both.
+objc2 = "0.6.5"
+# The main thread's queue: how the folder dialog is opened outside the event handler (main.rs).
+dispatch2 = "0.3.1"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSString"] }
+
+[features]
+# A test hook in the window: scripts are run in the page from files in a folder
+# (src/probe.rs, desktop/test-window.sh). Never part of a release build.
+probe = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

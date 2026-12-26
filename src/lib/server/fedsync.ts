@@ -10,7 +10,7 @@
  * scanner's unmounted-NAS safety valve).
  */
 import { db } from './db';
-import { appMetaGet, appMetaSet } from './state';
+import { appMetaGet, appMetaSet, onStateReplaced } from './state';
 import { noteExternalIndexChange } from './indexer';
 import {
 	listLinks,
@@ -204,6 +204,16 @@ export async function maybeAutoFedSync(): Promise<void> {
  *  into ONE run shortly after the last call — instead of five syncs hammering the peer's catalog
  *  endpoint in as many seconds. */
 const _scheduled = new Map<number, ReturnType<typeof setTimeout>>();
+// After a restore (backup.ts) the links are other links: nothing remembered about the old ones
+// applies, and the next minute tick syncs at once, as after a start.
+onStateReplaced(() => {
+	_fingerprints.clear();
+	_dedupeSkipped.clear();
+	for (const timer of _scheduled.values()) clearTimeout(timer);
+	_scheduled.clear();
+	_lastAuto = 0;
+	_last = null;
+});
 export function scheduleFedSync(linkId: number, delayMs = 2000): void {
 	clearTimeout(_scheduled.get(linkId));
 	_scheduled.set(

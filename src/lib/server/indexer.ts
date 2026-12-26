@@ -26,7 +26,7 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { MEDIA_ROOT } from './config';
 import { db } from './db';
-import { resolveLibraries, type Library } from './libraries';
+import { resolveLibraries, type Library, type Reread } from './libraries';
 import { gcShares } from './share';
 import { applyNewChannelDefault } from './visibility';
 import { warmImage } from './imagecache';
@@ -47,12 +47,12 @@ import { CAST_CAP, type StoredCredits } from './credits';
  */
 export const INDEX_PARSE_REV = 1;
 
-const MEDIA_EXTS = ['.mp4', '.mkv', '.webm', '.m4v'];
+export const MEDIA_EXTS = ['.mp4', '.mkv', '.webm', '.m4v'];
 const THUMB_EXTS = ['.jpg', '.jpeg', '.png', '.webp'];
 const POSTER_NAMES = ['poster.jpg', 'poster.png', 'poster.webp'];
 const FANART_NAMES = ['fanart.jpg', 'fanart.png', 'fanart.webp', 'banner.jpg'];
-const INFO_SUFFIX = '.info.json';
-const NFO_SUFFIX = '.nfo';
+export const INFO_SUFFIX = '.info.json';
+export const NFO_SUFFIX = '.nfo';
 const BATCH = 25; // files processed between event-loop yields
 const SUB_CHUNK = 200; // videos whose subtitle rows are rewritten per transaction (syncSubtitles)
 
@@ -80,16 +80,144 @@ function pathSortsFirst(a: string, b: string): boolean {
 
 async function isFile(p: string): Promise<boolean> {
 	try {
-		return (await fsp.stat(p)).isFile();
+		return (await disk(() => fsp.stat(p))).isFile();
 	} catch {
 		return false;
 	}
 }
 
-async function firstExisting(dir: string, names: string[]): Promise<string | null> {
+// --- one listing per folder per scan, and several items read at once ---------------------------
+//
+// Measured on the owner's library over NFS (2026-12-24): a scan spends about 95% of its time waiting
+// on file operations, not parsing. Two things were wasteful: the same folder was listed again for
+// every video in it (a thumbnail lookup per video, then once more for subtitles), and files were
+// opened strictly one after another although a network disk answers several requests at once about
+// three times as fast as one at a time. Hence the tools below. None changes WHAT is read or what a
+// row holds: tests/scan-readahead.test.ts compares the index row for row.
+
+/**
+ * How many file operations a scan has with the disk at once. They run on Node's thread pool (4
+ * threads unless UV_THREADPOOL_SIZE says otherwise; scripts/start.mjs raises it to 16), which also
+ * serves every request that touches a file. The scan takes at most half of it, so a scan never
+ * leaves a viewer's request waiting behind eight slow reads from a NAS. Without the larger pool
+ * that is 2.
+ */
+export function scanReadAhead(): number {
+	const pool = parseInt(process.env.UV_THREADPOOL_SIZE ?? '', 10);
+	return Math.max(2, Math.min(8, Math.floor((Number.isFinite(pool) && pool > 0 ? pool : 4) / 2)));
+}
+
+/**
+ * The gate every file operation of a scan goes through: at most `scanReadAhead()` of them are with
+ * the disk at any moment, the rest wait their turn in order. This, not the number of items being
+ * prepared, is what keeps the promise above, so `op` must be ONE operation (or one open-read-close)
+ * and must never call `disk` itself: a waiting operation inside a running one could wait forever.
+ */
+let diskBusy = 0;
+const diskQueue: (() => void)[] = [];
+/** What the scan in flight has asked of the disk so far, for the log: when a scan is slow, the
+ *  first question is how much it read and how fast. Reset when a scan starts. */
+const diskStats = { ops: 0, files: 0, bytes: 0 };
+async function disk<T>(op: () => Promise<T>): Promise<T> {
+	diskStats.ops++;
+	if (diskBusy >= scanReadAhead()) await new Promise<void>((go) => diskQueue.push(go));
+	else diskBusy++;
+	try {
+		return await op();
+	} finally {
+		const next = diskQueue.shift();
+		if (next) next(); // the turn passes straight on: the count does not move
+		else diskBusy--;
+	}
+}
+
+const secs = (ms: number): string => (Math.round(ms / 100) / 10).toFixed(1);
+function byteSize(n: number): string {
+	if (n >= 1e9) return (n / 1e9).toFixed(1) + ' GB';
+	if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e8 ? 0 : 1) + ' MB';
+	return Math.round(n / 1e3) + ' KB';
+}
+/** A top-level folder (a channel, a show) that takes this long gets a line of its own in the log. */
+const SLOW_FOLDER_MS = 15_000;
+/** While a scan runs, one line this often saying where it is and how fast it is reading. */
+const HEARTBEAT_MS = 30_000;
+
+/** What one `readdir` returned, kept for the length of one scan. */
+interface Listing {
+	/** name → 'f' regular file, 'd' directory, 'l' symlink, 'o' anything else; in directory order. */
+	kind: Map<string, 'f' | 'd' | 'l' | 'o'>;
+	names?: string[];
+	folded?: Set<string>;
+	images?: { name: string; stem: string }[];
+}
+/** Lists a folder, once per scan (null: it could not be read). `warm` starts listing folders the
+ *  walk is about to enter, so it does not have to wait for them one after another (a library with
+ *  a folder per video is otherwise held to the pace of one listing at a time). */
+type Lister = ((dir: string) => Promise<Listing | null>) & { warm: (dirs: string[]) => void };
+
+async function readListing(dir: string): Promise<Listing | null> {
+	let entries: fs.Dirent[];
+	try {
+		entries = await disk(() => fsp.readdir(dir, { withFileTypes: true }));
+	} catch {
+		return null;
+	}
+	const kind: Listing['kind'] = new Map();
+	for (const e of entries) {
+		kind.set(e.name, e.isFile() ? 'f' : e.isDirectory() ? 'd' : e.isSymbolicLink() ? 'l' : 'o');
+	}
+	return { kind };
+}
+
+/** Folders remembered by one scan. Past this the rest are simply listed each time they are asked
+ *  for, as before: the cache is a saving, never a requirement. */
+const LISTING_CAP = 50_000;
+
+function scanLister(): Lister {
+	const cache = new Map<string, Promise<Listing | null>>();
+	const list = (dir: string): Promise<Listing | null> => {
+		let hit = cache.get(dir);
+		if (!hit) {
+			hit = readListing(dir);
+			if (cache.size < LISTING_CAP) cache.set(dir, hit);
+		}
+		return hit;
+	};
+	return Object.assign(list, {
+		warm: (dirs: string[]): void => {
+			// Only while results are kept: past the cap a listing made early would be made twice.
+			for (const dir of dirs) if (cache.size < LISTING_CAP && !cache.has(dir)) void list(dir);
+		}
+	});
+}
+
+/** How many folders ahead of the walk are listed early (`Lister.warm`). */
+const WARM_AHEAD = 4;
+
+const listedNames = (l: Listing): string[] => (l.names ??= [...l.kind.keys()]);
+/** One spelling for names that differ only in letter case or in how accents are encoded. */
+const fold = (name: string): string => name.normalize('NFC').toLowerCase();
+
+/**
+ * Is `dir/name` a regular file? Answered from the folder's listing. The disk is still asked, exactly
+ * as it was before listings were kept, in the cases where the listing cannot say: a symlink, a folder
+ * that could not be listed, and a name the listing holds only in another letter case or accent
+ * encoding (a disk that ignores those differences would open it; one that does not, will not).
+ */
+async function fileIn(ls: Lister, dir: string, name: string): Promise<boolean> {
+	const l = await ls(dir);
+	if (!l) return isFile(path.join(dir, name));
+	const k = l.kind.get(name);
+	if (k === 'f') return true;
+	if (k === 'l') return isFile(path.join(dir, name));
+	if (k !== undefined) return false;
+	l.folded ??= new Set(listedNames(l).map(fold));
+	return l.folded.has(fold(name)) ? isFile(path.join(dir, name)) : false;
+}
+
+async function firstExisting(ls: Lister, dir: string, names: string[]): Promise<string | null> {
 	for (const name of names) {
-		const candidate = path.join(dir, name);
-		if (await isFile(candidate)) return candidate;
+		if (await fileIn(ls, dir, name)) return path.join(dir, name);
 	}
 	return null;
 }
@@ -100,25 +228,74 @@ async function firstExisting(dir: string, names: string[]): Promise<string | nul
  * `<base>.<img>`, `<mediafile>.<img>` (Title.mp4.jpg), `<base>…​.<img>` (Title-thumb.jpg),
  * else the lone image in the dir.
  */
-async function findThumb(parent: string, base: string, mediaName: string): Promise<string | null> {
-	let entries: string[];
-	try {
-		entries = await fsp.readdir(parent);
-	} catch {
-		return null;
-	}
-	const images = entries.filter((n) => THUMB_EXTS.includes(path.extname(n).toLowerCase()));
+async function findThumb(ls: Lister, parent: string, base: string, mediaName: string): Promise<string | null> {
+	const l = await ls(parent);
+	if (!l) return null;
+	const images = (l.images ??= listedNames(l)
+		.filter((n) => THUMB_EXTS.includes(path.extname(n).toLowerCase()))
+		.map((n) => ({ name: n, stem: n.slice(0, n.length - path.extname(n).length).toLowerCase() })));
 	if (images.length === 0) return null;
-	const stem = (n: string) => n.slice(0, n.length - path.extname(n).length).toLowerCase();
 	const baseL = base.toLowerCase();
 	const mediaL = mediaName.toLowerCase();
 	const pick =
-		images.find((n) => stem(n) === baseL) ??
-		images.find((n) => stem(n) === mediaL) ??
-		images.find((n) => stem(n).startsWith(baseL)) ??
+		images.find((i) => i.stem === baseL) ??
+		images.find((i) => i.stem === mediaL) ??
+		images.find((i) => i.stem.startsWith(baseL)) ??
 		(images.length === 1 ? images[0] : undefined);
-	return pick ? path.join(parent, pick) : null;
+	return pick ? path.join(parent, pick.name) : null;
 }
+
+/**
+ * Prepare several items at once with `gather` and hand the results back IN THE ORDER OF `source`.
+ * `gather` is the part of an item that only waits on the disk (stat, list, read); everything that
+ * decides something (who owns an id, what is written, the counters) stays with the caller, which
+ * sees one item at a time in the same order as when files were read one by one. That order is what
+ * the same-id-twice rule depends on (`claim` in scan()), so do not turn this into "whichever
+ * finishes first".
+ *
+ * Up to `window` items are being prepared or wait for their turn. It is wider than the number of
+ * disk operations allowed at once (`disk`), because results are taken in order: while a 40 MB file
+ * at the front is still being read, the small ones behind it finish and would otherwise leave the
+ * disk idle. What finished results hold in memory is bounded separately: once they weigh more than
+ * `maxHeld` (bytes, by `weigh`), nothing new is started until the caller has taken some.
+ */
+async function* readAhead<T, R>(
+	source: Iterable<T> | AsyncIterable<T>,
+	limits: { window: number; maxHeld: number; weigh: (result: R) => number },
+	gather: (item: T) => Promise<R>
+): AsyncGenerator<R> {
+	const items =
+		Symbol.asyncIterator in source ? source[Symbol.asyncIterator]() : (source as Iterable<T>)[Symbol.iterator]();
+	const slots: { result: Promise<R>; weight: number }[] = [];
+	let held = 0;
+	let more = true;
+	for (;;) {
+		while (more && slots.length < limits.window && (slots.length === 0 || held < limits.maxHeld)) {
+			const next = await items.next();
+			if (next.done) {
+				more = false;
+				break;
+			}
+			const slot = { result: gather(next.value), weight: 0 };
+			slot.result.then(
+				(r) => {
+					slot.weight = limits.weigh(r);
+					held += slot.weight;
+				},
+				() => {} // surfaced when its turn comes; never an unhandled rejection if the caller stops early
+			);
+			slots.push(slot);
+		}
+		const head = slots.shift();
+		if (!head) return;
+		const result = await head.result;
+		held -= head.weight;
+		yield result;
+	}
+}
+
+/** Finished-but-not-yet-handled metadata a scan may hold in memory (see `readAhead`). */
+const HELD_BYTES = 64 * 1024 * 1024;
 
 function toTimestamp(info: Record<string, unknown>): number | null {
 	const ts = info.timestamp;
@@ -193,32 +370,39 @@ const VIDEO_COLUMNS = [
 	'video_path', 'thumb_path', 'info_path', 'mtime'
 ];
 
-/** Recursively yield every *.info.json path under a dir, dirs & files sorted. */
-async function* walkInfo(dir: string): AsyncGenerator<string> {
-	let entries: fs.Dirent[];
-	try {
-		entries = await fsp.readdir(dir, { withFileTypes: true });
-	} catch {
-		return;
+/** A listing's regular files and its subfolders, each sorted (a symlink is neither, as before). */
+function filesAndDirs(l: Listing): { files: string[]; dirs: string[] } {
+	const files: string[] = [];
+	const dirs: string[] = [];
+	for (const [name, k] of l.kind) {
+		if (k === 'f') files.push(name);
+		else if (k === 'd') dirs.push(name);
 	}
-	const files = entries.filter((e) => e.isFile()).map((e) => e.name).sort();
-	const dirs = entries.filter((e) => e.isDirectory()).map((e) => e.name).sort();
+	return { files: files.sort(), dirs: dirs.sort() };
+}
+
+/** Recursively yield every *.info.json path under a dir, dirs & files sorted. */
+async function* walkInfo(ls: Lister, dir: string): AsyncGenerator<string> {
+	const l = await ls(dir);
+	if (!l) return;
+	const { files, dirs } = filesAndDirs(l);
 	for (const f of files) if (f.endsWith(INFO_SUFFIX)) yield path.join(dir, f);
-	for (const d of dirs) yield* walkInfo(path.join(dir, d));
+	for (let i = 0; i < dirs.length; i++) {
+		ls.warm(dirs.slice(i + 1, i + 1 + WARM_AHEAD).map((d) => path.join(dir, d)));
+		yield* walkInfo(ls, path.join(dir, dirs[i]));
+	}
 }
 
 /** Recursively yield every media file under a dir (series episodes), dirs & files sorted. */
-async function* walkMedia(dir: string): AsyncGenerator<string> {
-	let entries: fs.Dirent[];
-	try {
-		entries = await fsp.readdir(dir, { withFileTypes: true });
-	} catch {
-		return;
-	}
-	const files = entries.filter((e) => e.isFile()).map((e) => e.name).sort();
-	const dirs = entries.filter((e) => e.isDirectory()).map((e) => e.name).sort();
+async function* walkMedia(ls: Lister, dir: string): AsyncGenerator<string> {
+	const l = await ls(dir);
+	if (!l) return;
+	const { files, dirs } = filesAndDirs(l);
 	for (const f of files) if (MEDIA_EXTS.includes(path.extname(f).toLowerCase())) yield path.join(dir, f);
-	for (const d of dirs) yield* walkMedia(path.join(dir, d));
+	for (let i = 0; i < dirs.length; i++) {
+		ls.warm(dirs.slice(i + 1, i + 1 + WARM_AHEAD).map((d) => path.join(dir, d)));
+		yield* walkMedia(ls, path.join(dir, dirs[i]));
+	}
 }
 
 // --- series: Kodi/Emby .nfo parsing (dep-free — the fields are flat, controlled *arr output) --------
@@ -313,7 +497,7 @@ function parseEpisodeNfo(xml: string): EpisodeMeta {
 }
 
 // Fallback when a media file has no sibling .nfo: pull SxxExx + a title from the filename.
-const SXXEXX = /\bS(\d{1,4})E(\d{1,4})\b/i;
+export const SXXEXX = /\bS(\d{1,4})E(\d{1,4})\b/i;
 // Separator-tolerant ([-. ] not just space: scene names are dot-separated) and end-anchored-or-more,
 // so `Some.Movie.1080p` and `Title WEBDL-1080p …` both strip from the first quality token on.
 const QUALITY_TAG =
@@ -345,9 +529,9 @@ function pathId(relPath: string): string {
 
 // --- movies: Kodi/Radarr <movie> .nfo + `Name (Year)` folders --------------------------------------
 
-const MOVIE_NFO = 'movie.nfo';
+export const MOVIE_NFO = 'movie.nfo';
 /** Trailers/samples living beside the main file are not the movie (Radarr writes `<base>-trailer`). */
-const NON_FEATURE = /(^|[-. ])(trailer|sample)$/i;
+export const NON_FEATURE = /(^|[-. ])(trailer|sample)$/i;
 
 /** Every `<name>…</name>` occurrence, entity-decoded — Kodi lists genres as repeated `<genre>` tags. */
 function xmlTags(xml: string, name: string): string[] {
@@ -507,7 +691,7 @@ function parseMovieNfo(xml: string): MovieMeta {
 }
 
 // `Heat (1995)` — the Radarr/Kodi naming convention; the parenthesised year is the anchor.
-const NAME_YEAR = /^(.+?)[ .]\(((?:19|20)\d{2})\)/;
+export const NAME_YEAR = /^(.+?)[ .]\(((?:19|20)\d{2})\)/;
 // Un-renamed scene releases: dot/underscore-separated with a BARE year token
 // (`American.Reunion.2012.UNRATED.BluRay.1080p.DTS-HD…`). GREEDY title so the LAST year-like token
 // anchors (`Blade.Runner.2049.2017` → year 2017), and everything after it (edition/quality/group)
@@ -532,19 +716,16 @@ function parseMovieFilename(base: string): { title: string | null; year: number 
  * ROOT, where a folder-level poster.jpg would otherwise wrongly attach to every loose movie.
  */
 async function movieArt(
+	ls: Lister,
 	dir: string,
 	base: string,
 	genericOk: boolean
 ): Promise<{ poster: string | null; fanart: string | null }> {
-	let poster = genericOk ? await firstExisting(dir, POSTER_NAMES) : null;
-	let fanart = genericOk ? await firstExisting(dir, FANART_NAMES) : null;
+	let poster = genericOk ? await firstExisting(ls, dir, POSTER_NAMES) : null;
+	let fanart = genericOk ? await firstExisting(ls, dir, FANART_NAMES) : null;
 	if (!poster || !fanart) {
-		let entries: string[] = [];
-		try {
-			entries = await fsp.readdir(dir);
-		} catch {
-			/* unreadable dir → no art */
-		}
+		const l = await ls(dir);
+		const entries = l ? listedNames(l) : []; // unreadable dir → no art
 		const baseL = base.toLowerCase();
 		const find = (suffix: string): string | undefined =>
 			entries.find((n) => {
@@ -567,22 +748,21 @@ async function movieArt(
 
 /** The main feature in a movie folder: the LARGEST media file in its root (multi-file folders carry
  *  editions/extras — size beats name heuristics), trailers/samples excluded, subfolders ignored. */
-async function mainFeature(dir: string): Promise<string | null> {
-	let entries: string[];
-	try {
-		entries = await fsp.readdir(dir);
-	} catch {
-		return null;
-	}
+async function mainFeature(ls: Lister, dir: string): Promise<string | null> {
+	const l = await ls(dir);
+	if (!l) return null;
+	const candidates = listedNames(l).filter(
+		(n) => MEDIA_EXTS.includes(path.extname(n).toLowerCase()) && !NON_FEATURE.test(path.parse(n).name)
+	);
+	// The usual folder holds one film: nothing to compare, so its size is not asked for.
+	if (candidates.length === 1 && l.kind.get(candidates[0]) === 'f') return path.join(dir, candidates[0]);
 	let best: string | null = null;
 	let bestSize = -1;
-	for (const n of entries) {
-		if (!MEDIA_EXTS.includes(path.extname(n).toLowerCase())) continue;
-		if (NON_FEATURE.test(path.parse(n).name)) continue;
+	for (const n of candidates) {
 		const p = path.join(dir, n);
 		let size: number;
 		try {
-			size = (await fsp.stat(p)).size;
+			size = (await disk(() => fsp.stat(p))).size;
 		} catch {
 			continue;
 		}
@@ -724,10 +904,50 @@ export interface ScanProgress {
 	library: string | null;
 	videos: number;
 	indexed: number;
+	/** Every library of this scan in the order it is read, each with how far along it is. For the
+	 *  OWNER's screens only: the status routes leave it out for everyone else, because it names
+	 *  libraries an account may have no access to (`publicProgress` below). */
+	libraries: LibraryProgress[];
+	/** The last few titles this scan added that have a picture, oldest first. Owner only, like
+	 *  `libraries`. It is what the progress card shows arriving. */
+	found: FoundTitle[];
+}
+
+/** A title the scan in flight has just added. `n` counts up through the scan, so a screen can tell
+ *  the ones it has already shown. The picture is at `/<art>/<id>` (a show's or a film's poster, a
+ *  creator video's thumbnail): an id, never a file path. */
+export interface FoundTitle {
+	n: number;
+	art: 'poster' | 'thumb';
+	id: string;
+	title: string;
+}
+const FOUND_KEPT = 12;
+
+/** One library's share of the scan in flight. Counted in the library's top-level folders (channels,
+ *  shows, films): the one unit known before anything is opened, from a single listing. It says how
+ *  far the walk is, not how long is left: a show of 300 episodes is one folder, like a single film. */
+export interface LibraryProgress {
+	name: string;
+	format: Library['format'];
+	state: 'waiting' | 'scanning' | 'done';
+	/** Titles recognised in this library so far (unchanged ones included). */
+	videos: number;
+	done: number;
+	total: number;
+	/** The top-level folder being read right now (a channel, a show, a film), while `scanning`. */
+	current: string | null;
+}
+
+/** `progress` as an account that is not the owner may see it: without the list of libraries and
+ *  without the titles just found. */
+export function publicProgress(p: ScanProgress | null): Omit<ScanProgress, 'libraries' | 'found'> | null {
+	return p ? { library: p.library, videos: p.videos, indexed: p.indexed } : null;
 }
 
 /** Shared per-scan state threaded into the per-format indexers. */
 interface ScanCtx {
+	/** Re-read items even when unchanged. Set per library by `scan` before that library's walk. */
 	full: boolean;
 	existing: Map<string, { id: string; mtime: number }>;
 	/** May the copy whose metadata file is `relInfo` write the row for content id `id`? Answers
@@ -737,6 +957,22 @@ interface ScanCtx {
 	setAside: (id: string, relInfo: string, mtime: number, holder: string) => void;
 	/** Was this unchanged file set aside as a duplicate by an earlier scan, and is that still so? */
 	shadowed: (relInfo: string, mtime: number) => Promise<boolean>;
+	/** The cheap half of `shadowed`, safe to ask AHEAD of an item's turn: was it set aside before and
+	 *  is it unchanged? If so its file is not read ahead; `shadowed` decides when its turn comes. */
+	maybeShadowed: (relInfo: string, mtime: number) => boolean;
+	/** This scan's folder listings (one `readdir` per folder, shared by every lookup). */
+	list: Lister;
+	/** Hand the event loop back if this scan has held it for a while. With files read ahead, several
+	 *  results can be ready at once, and working through them back to back (a creator video's metadata
+	 *  file takes 10 to 20 ms to parse) would hold up every request in between. */
+	breathe: () => Promise<void>;
+	/** A library's walk announces how many top-level folders it has, names each as it starts on it
+	 *  and ticks it off when it is done. */
+	plan: (lib: Library, total: number) => void;
+	enter: (lib: Library, folder: string) => void;
+	step: (lib: Library) => void;
+	/** A show with a poster was added (films and creator videos are noted as their rows are written). */
+	found: (art: FoundTitle['art'], id: string, title: string) => void;
 	seenVideos: Set<string>;
 	seenChannels: Set<string>;
 	upsertBatch: (rows: Row[]) => void;
@@ -763,15 +999,24 @@ interface ScanCtx {
 /**
  * Full walk + incremental upsert + prune. Async so it yields between batches.
  *
- * `full` = re-parse every item even when its sidecar mtime is unchanged. The default (incremental)
- * skips unchanged items for speed, but that means a `thumb_path` (or any derived field) recorded when
- * a file existed is never re-checked if the source later renames/removes it — so a vanished thumbnail
- * 404s forever. A full rescan re-runs detection for everything and self-heals such stale references,
- * without deleting index.db. Exposed via `POST /api/scan?full=1`.
+ * `reread` (libraries.ts `Reread`): `true` = re-parse every item even when its sidecar mtime is
+ * unchanged. The default (`false`, incremental) skips unchanged items for speed, but that means a
+ * `thumb_path` (or any derived field) recorded when a file existed is never re-checked if the source
+ * later renames/removes it — so a vanished thumbnail 404s forever. A full rescan re-runs detection
+ * for everything and self-heals such stale references, without deleting index.db. Exposed via
+ * `POST /api/scan?full=1`.
+ *
+ * A LIST of library ids re-parses every item of those libraries and is incremental for the rest:
+ * what a library added, edited or deleted needs (the libraries page works the list out with
+ * `librariesTouching`). The walk, the same-id-twice rule and the prune are the same in all three:
+ * every library is always walked, so `seenVideos` always covers the whole index.
  */
-export async function scan(full = false): Promise<ScanStats> {
+export async function scan(reread: Reread = false, why = ''): Promise<ScanStats> {
 	const start = Date.now();
 	const database = db();
+	const all = reread === true;
+	const some = new Set<number>(typeof reread === 'boolean' ? [] : reread);
+	diskStats.ops = diskStats.files = diskStats.bytes = 0;
 
 	let ok = false;
 	try {
@@ -792,13 +1037,31 @@ export async function scan(full = false): Promise<ScanStats> {
 	const insTags = database.prepare(
 		'INSERT INTO video_tags (video_id, tag) SELECT ?, value FROM json_each(?)'
 	);
-	const upsertBatch = database.transaction((rows: Row[]) => {
+	const upsertRows = database.transaction((rows: Row[]) => {
 		for (const row of rows) {
 			upsertVideo.run(row);
 			delTags.run(row.id as string);
 			insTags.run(row.id as string, row.tags as string);
 		}
 	});
+	// The titles the progress card shows arriving (FoundTitle), noted AFTER the write so the picture's
+	// route finds the row: a film by its poster, a creator video by its thumbnail. An episode is not
+	// noted (its show is, once, by indexSeries).
+	const found: FoundTitle[] = [];
+	let foundCount = 0;
+	const noteFound = (art: FoundTitle['art'], id: string, title: string): void => {
+		found.push({ n: ++foundCount, art, id, title });
+		if (found.length > FOUND_KEPT) found.shift();
+	};
+	const upsertBatch = (rows: Row[]): void => {
+		upsertRows(rows);
+		for (const r of rows) {
+			if (r.poster_path) noteFound('poster', String(r.id), String(r.title ?? ''));
+			else if (r.thumb_path && r.season_number == null && r.episode_number == null) {
+				noteFound('thumb', String(r.id), String(r.title ?? ''));
+			}
+		}
+	};
 
 	// Stub: ensure the row exists + refresh kind/poster/fanart from disk, but DON'T touch the
 	// display name (so an incremental scan of an all-cached channel keeps its real name).
@@ -888,6 +1151,7 @@ export async function scan(full = false): Promise<ScanStats> {
 		shadowedCopies.delete(relInfo);
 		return false;
 	};
+	const maybeShadowed = (relInfo: string, mtime: number): boolean => shadowedCopies.get(relInfo)?.mtime === mtime;
 
 	// "Is this channel NEW?" is answered from DURABLE state.channels_seen, never from this disposable
 	// index: deleting index.db is a documented-safe op, and if the check read the index a rebuild would
@@ -913,17 +1177,65 @@ export async function scan(full = false): Promise<ScanStats> {
 		'UPDATE channels SET video_count = ' +
 			'(SELECT COUNT(*) FROM videos WHERE videos.channel_id = channels.id) WHERE library_id IS ?'
 	);
+	// Per-library progress (LibraryProgress), filled in once the libraries are known, further down.
+	const libraryProgress: LibraryProgress[] = [];
+	const progressOf = new Map<Library, LibraryProgress & { startedAt: number }>();
+	const publish = (library: string | null): void => {
+		_progress = { library, videos: seenVideos.size, indexed: counters.indexed, libraries: libraryProgress, found };
+	};
 	const onBatch = (lib: Library): void => {
 		refreshCounts.run(lib.id);
-		_progress = { library: lib.name, videos: seenVideos.size, indexed: counters.indexed };
+		const p = progressOf.get(lib);
+		if (p) p.videos = seenVideos.size - p.startedAt;
+		publish(lib.name);
 	};
+	const plan = (lib: Library, total: number): void => {
+		const p = progressOf.get(lib);
+		if (p) p.total = total;
+	};
+	// The top-level folder being read, timed: one that took long is where a slow scan spent its time,
+	// and that is worth a line in the log (a channel of large metadata files on a network disk).
+	let folder: { lib: Library; name: string; at: number; videos: number; bytes: number } | null = null;
+	const enter = (lib: Library, name: string): void => {
+		const p = progressOf.get(lib);
+		if (p) p.current = name;
+		folder = { lib, name, at: Date.now(), videos: seenVideos.size, bytes: diskStats.bytes };
+	};
+	const step = (lib: Library): void => {
+		const p = progressOf.get(lib);
+		if (p && p.done < p.total) p.done++;
+		if (folder && folder.lib === lib) {
+			const took = Date.now() - folder.at;
+			if (took >= SLOW_FOLDER_MS) {
+				console.log(
+					`[mytview] scan: ${lib.name}: "${folder.name}" took ${secs(took)}s ` +
+						`(${seenVideos.size - folder.videos} items, ${byteSize(diskStats.bytes - folder.bytes)} read)`
+				);
+			}
+			folder = null;
+		}
+	};
+	let lastBreath = performance.now();
+	const breathe = async (): Promise<void> => {
+		if (performance.now() - lastBreath < 12) return;
+		await tick();
+		lastBreath = performance.now();
+	};
+	const list = scanLister();
 
 	const ctx: ScanCtx = {
-		full,
+		full: all,
 		existing,
 		claim,
 		setAside,
 		shadowed,
+		maybeShadowed,
+		list,
+		breathe,
+		plan,
+		enter,
+		step,
+		found: noteFound,
 		seenVideos,
 		seenChannels,
 		upsertBatch,
@@ -955,25 +1267,54 @@ export async function scan(full = false): Promise<ScanStats> {
 	);
 	const isNewLib = (l: Library): boolean => !hasRows.get(l.id);
 	const ordered = [...libs.filter(isNewLib), ...libs.filter((l) => !isNewLib(l))];
+	const rereading = ordered.filter((l) => some.has(l.id)).map((l) => l.name);
 	console.log(
-		`[mytview] scan: started${full ? ' (full)' : ''} — ${libs.length} librar${libs.length === 1 ? 'y' : 'ies'}` +
-			(ordered.length ? ` [${ordered.map((l) => l.name).join(', ')}]` : ' (nothing to index)')
+		`[mytview] scan: started${all ? ' (full)' : rereading.length ? ` (re-reading ${rereading.join(', ')})` : ''}` +
+			` — ${libs.length} librar${libs.length === 1 ? 'y' : 'ies'}` +
+			(ordered.length ? ` [${ordered.map((l) => l.name).join(', ')}]` : ' (nothing to index)') +
+			(why ? `; asked for by: ${why}` : '')
 	);
 	if (reparseMovies && existing.size > 0 && libs.some((l) => l.format === 'movies')) {
 		console.log('[mytview] scan: reading movie metadata files again, once, for fields added by this version');
 	}
+	// How much there is to do, before doing any of it: one listing per library (kept, so the walk
+	// below does not list the folder again). A folder that cannot be listed counts as nothing here
+	// and is reported where it always was, when its turn comes.
 	for (const lib of ordered) {
-		_progress = { library: lib.name, videos: seenVideos.size, indexed: counters.indexed };
-		const before = seenVideos.size;
+		const p = { name: lib.name, format: lib.format, state: 'waiting' as const, videos: 0, done: 0, total: 0, current: null, startedAt: 0 };
+		progressOf.set(lib, p);
+		libraryProgress.push(p);
+	}
+	publish(ordered[0]?.name ?? null);
+	for (const lib of ordered) {
+		const l = await list(lib.root);
+		if (l) plan(lib, topLevelCount(lib, l, childLibraryDirs(lib, libs)));
+	}
+	for (const lib of ordered) {
+		const p = progressOf.get(lib)!;
+		p.state = 'scanning';
+		p.startedAt = seenVideos.size;
+		publish(lib.name);
+		const before = { videos: seenVideos.size, read: counters.indexed, bytes: diskStats.bytes, at: Date.now() };
+		ctx.full = all || some.has(lib.id); // this library's items: all of them, or only what changed
 		if (lib.format === 'series') await indexSeries(lib, ctx);
 		else if (lib.format === 'movies') await indexMovies(lib, ctx);
 		else await indexChannels(lib, ctx, childLibraryDirs(lib, libs));
 		ctx.onBatch(lib); // final count refresh for libraries smaller than one batch
-		console.log(`[mytview] scan: ${lib.name} (${lib.format}) — ${seenVideos.size - before} items`);
+		p.done = p.total;
+		p.state = 'done';
+		p.current = null;
+		// How many of its items were opened and how much that was: a routine scan that reads gigabytes,
+		// or a library that takes minutes, shows here.
+		console.log(
+			`[mytview] scan: ${lib.name} (${lib.format}) — ${seenVideos.size - before.videos} items, ` +
+				`${counters.indexed - before.read} read (${byteSize(diskStats.bytes - before.bytes)}), ` +
+				`${secs(Date.now() - before.at)}s`
+		);
 	}
 
 	// Cleanup phase (prune + counts): no current library.
-	_progress = { library: null, videos: seenVideos.size, indexed: counters.indexed };
+	publish(null);
 
 	// SAFETY VALVE: a scan that previously indexed videos but now sees NONE is far more likely a dead
 	// mount than a deliberately emptied library — the MEDIA_ROOT stat above passes for an EMPTY mount
@@ -981,7 +1322,7 @@ export async function scan(full = false): Promise<ScanStats> {
 	// nothing (it self-heals on remount, but watch-state joins, shares, and channel pages all break
 	// meanwhile). Keep the stale index, log loudly, and let the owner force a real wipe with the
 	// owner-gated POST /api/scan?full=1 if the library truly is empty now.
-	if (!full && existing.size > 0 && seenVideos.size === 0) {
+	if (reread === false && existing.size > 0 && seenVideos.size === 0) {
 		console.error(
 			`[mytview] scan saw 0 videos where the index holds ${existing.size} — suspected unmounted/` +
 				'empty library; skipping prune. If the library really is empty, force with POST /api/scan?full=1.'
@@ -1033,7 +1374,7 @@ export async function scan(full = false): Promise<ScanStats> {
 	// Creator support links (supportlinks.ts): re-aggregated over the WHOLE channel after every scan —
 	// the recurrence threshold is a channel-level fact an incremental scan can't maintain per video.
 	await refreshSupportLinks(database);
-	await syncSubtitles(database);
+	await syncSubtitles(database, list);
 	// Only now, after a walk that completed: the early returns above (dead mount) and a thrown error
 	// leave the old number in place, so the re-read is simply tried again by the next scan.
 	if (reparseMovies) database.pragma(`user_version = ${INDEX_PARSE_REV}`);
@@ -1058,11 +1399,11 @@ export async function scan(full = false): Promise<ScanStats> {
  * video is skipped by the incremental scan and its new subtitle never appears until a full rescan —
  * i.e. exactly the case this feature exists for would silently not work.
  *
- * One readdir per distinct directory (cached — a season folder holds many episodes), and rows are
- * only rewritten when the set actually changed, so a scan over a library with no new subtitles costs
- * a directory listing and no writes.
+ * It reads the folder listings the walk already made (`Lister`), so it costs no listing of its own
+ * for a folder the walk visited, and rows are only rewritten when the set actually changed: a scan
+ * over a library with no new subtitles writes nothing.
  */
-async function syncSubtitles(database: Database.Database): Promise<void> {
+async function syncSubtitles(database: Database.Database, ls: Lister): Promise<void> {
 	// peer_id IS NULL: mirrored federation rows are sync-owned and their paths aren't ours to read.
 	const videos = database
 		.prepare('SELECT id, video_path FROM videos WHERE peer_id IS NULL')
@@ -1100,11 +1441,9 @@ async function syncSubtitles(database: Database.Database): Promise<void> {
 		const relDir = path.dirname(v.video_path);
 		let entries = dirCache.get(relDir);
 		if (entries === undefined) {
-			try {
-				entries = await fsp.readdir(path.join(MEDIA_ROOT, relDir));
-			} catch {
-				entries = [];
-			}
+			// The walk listed this folder minutes ago at most; that listing is used again here.
+			const l = await ls(path.join(MEDIA_ROOT, relDir));
+			entries = l ? listedNames(l) : [];
 			dirCache.set(relDir, entries);
 		}
 		const tracks = findSubtitles(entries, path.basename(v.video_path)).map((t) => ({
@@ -1144,24 +1483,62 @@ function childLibraryDirs(lib: Library, all: Library[]): Set<string> {
  * (e.g. a series folder under a channels-at-root library), so it isn't mistaken for a channel.
  */
 async function indexChannels(lib: Library, ctx: ScanCtx, excluded: Set<string>): Promise<void> {
-	const topDirs = (await fsp.readdir(lib.root, { withFileTypes: true }))
-		.filter((e) => {
-			if (!e.isDirectory() || excluded.has(e.name)) return false;
-			// 'fed:' is the reserved mirrored-content namespace (a dir named fed:* would shadow it —
-			// design §7). Series/movies are immune (their ids get 'series:'/'movies:' prefixes).
-			if (e.name.startsWith('fed:')) {
-				console.warn(`[mytview] scan: skipping reserved-name directory "${e.name}" in ${lib.name}`);
-				return false;
-			}
-			return true;
-		})
-		.map((e) => e.name)
-		.sort();
+	const topDirs = channelFolders(await rootListing(ctx.list, lib.root), excluded, (name) =>
+		console.warn(`[mytview] scan: skipping reserved-name directory "${name}" in ${lib.name}`)
+	);
+	ctx.plan(lib, topDirs.length);
 
 	for (const cid of topDirs) {
+		ctx.enter(lib, cid);
 		await indexChannelDir(lib, ctx, cid, path.join(lib.root, cid), null, null);
+		ctx.step(lib);
 		await tick();
 	}
+}
+
+/** A library's own folder, listed. When it cannot be read, a channels or series scan stops with the
+ *  disk's own error, as it always has (a movies library is skipped instead): the prune then does not
+ *  run, which is what keeps the index when a folder is briefly unreachable. */
+async function rootListing(ls: Lister, root: string): Promise<Listing> {
+	const l = await ls(root);
+	if (l) return l;
+	await disk(() => fsp.readdir(root)); // throws the disk's own error
+	return (await readListing(root)) ?? { kind: new Map() };
+}
+
+/** The channel folders of a channels library: its subfolders, minus those that are another library
+ *  and minus the reserved names. Sorted. */
+function channelFolders(l: Listing, excluded: Set<string>, onReserved?: (name: string) => void): string[] {
+	return filesAndDirs(l).dirs.filter((name) => {
+		if (excluded.has(name)) return false;
+		// 'fed:' is the reserved mirrored-content namespace (a dir named fed:* would shadow it —
+		// design §7). Series/movies are immune (their ids get 'series:'/'movies:' prefixes).
+		if (name.startsWith('fed:')) {
+			onReserved?.(name);
+			return false;
+		}
+		return true;
+	});
+}
+
+/** What a movies library holds at its top: a folder per film, and films lying loose as files. */
+function movieEntries(l: Listing): { dirs: string[]; loose: string[] } {
+	const { files, dirs } = filesAndDirs(l);
+	return {
+		dirs,
+		loose: files.filter((f) => MEDIA_EXTS.includes(path.extname(f).toLowerCase()) && !NON_FEATURE.test(path.parse(f).name))
+	};
+}
+
+/** How many top-level folders a library's walk will tick off (LibraryProgress.total). Uses the same
+ *  functions as the walks themselves, so the two cannot disagree. */
+function topLevelCount(lib: Library, l: Listing, excluded: Set<string>): number {
+	if (lib.format === 'series') return filesAndDirs(l).dirs.length;
+	if (lib.format === 'movies') {
+		const m = movieEntries(l);
+		return m.dirs.length + m.loose.length;
+	}
+	return channelFolders(l, excluded).length;
 }
 
 /**
@@ -1179,8 +1556,8 @@ async function channelMetaDescription(infoPath: string, mtime: number): Promise<
 	if (hit && hit.mtime === mtime) return hit.description;
 	let description: string | null = null;
 	try {
-		if ((await fsp.stat(infoPath)).size <= CHANNEL_META_MAX_BYTES) {
-			const info = JSON.parse(await fsp.readFile(infoPath, 'utf-8')) as Record<string, unknown> | null;
+		if ((await disk(() => fsp.stat(infoPath))).size <= CHANNEL_META_MAX_BYTES) {
+			const info = JSON.parse(await disk(() => fsp.readFile(infoPath, 'utf-8'))) as Record<string, unknown> | null;
 			// Only playlist/channel-level metadata qualifies — a per-video sidecar is never `_type: 'playlist'`.
 			if (info && info._type === 'playlist' && typeof info.description === 'string' && info.description.trim()) {
 				description = info.description.trim();
@@ -1191,6 +1568,100 @@ async function channelMetaDescription(infoPath: string, mtime: number): Promise<
 	}
 	channelMetaCache.set(key, { mtime, description });
 	return description;
+}
+
+/** Where one metadata file stands, as far as the disk alone can say (see `readAhead`). */
+type Gathered<Read> =
+	| ({ state: 'cached'; id: string } & At) // unchanged since the last scan: nothing to read
+	| ({ state: 'maybeCopy' } & At) // set aside as a duplicate before; decided when its turn comes
+	| ({ state: 'orphan' } & At) // a creator-video metadata file with no video beside it
+	| ({ state: 'read' } & At & Read);
+/** `infoPath`: the file that is tracked for changes (absolute), `relInfo`: the same, as stored. */
+interface At {
+	infoPath: string;
+	relInfo: string;
+	mtime: number;
+}
+
+/** Unchanged, or set aside before? Then nothing is read ahead for it. */
+function settled(ctx: ScanCtx, at: At, checkCopy: boolean, incremental: boolean): Gathered<never> | null {
+	if (!incremental) return null;
+	const cached = ctx.existing.get(at.relInfo);
+	if (cached && cached.mtime === at.mtime) return { ...at, state: 'cached', id: cached.id };
+	if (checkCopy && ctx.maybeShadowed(at.relInfo, at.mtime)) return { ...at, state: 'maybeCopy' };
+	return null;
+}
+
+async function mtimeOf(p: string): Promise<number | null> {
+	try {
+		return (await disk(() => fsp.stat(p))).mtimeMs / 1000;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * A metadata file's bytes, or null when it cannot be read. Read with ONE request for the whole
+ * file, not `fsp.readFile`: that one asks for 512 KB at a time and needs the main thread between
+ * pieces, so every file being read ahead would stand still each time the scan parses one. A creator
+ * video's metadata file is megabytes (9 MB on average on the owner's library, 11 GB in all).
+ * Bytes, not text: several of these wait in memory for their turn, and text can take twice the room.
+ */
+function readBytes(p: string): Promise<Buffer | null> {
+	return disk(async () => {
+		let handle: fs.promises.FileHandle | null = null;
+		try {
+			handle = await fsp.open(p, 'r');
+			const { size } = await handle.stat();
+			if (size === 0) return await handle.readFile(); // empty, or a size the disk does not state
+			const buf = Buffer.allocUnsafe(size);
+			let got = 0;
+			while (got < size) {
+				const { bytesRead } = await handle.read(buf, got, size - got, got);
+				if (bytesRead === 0) break; // shorter than it said (replaced while reading): take what is there
+				got += bytesRead;
+			}
+			diskStats.files++;
+			diskStats.bytes += got;
+			return got === size ? buf : buf.subarray(0, got);
+		} catch {
+			return null;
+		} finally {
+			await handle?.close().catch(() => {});
+		}
+	});
+}
+
+/** `readAhead` for a library's items: twice as many in preparation as the disk takes at once, and
+ *  no more finished metadata in memory than HELD_BYTES. */
+function gatherAhead<T, R extends { state: string; bytes?: Buffer | null } | null>(
+	source: Iterable<T> | AsyncIterable<T>,
+	gather: (item: T) => Promise<R>
+): AsyncGenerator<R> {
+	return readAhead(
+		source,
+		{ window: scanReadAhead() * 2, maxHeld: HELD_BYTES, weigh: (r) => (r && r.state === 'read' ? (r.bytes?.length ?? 0) : 0) },
+		gather
+	);
+}
+
+type VideoFiles = { base: string; media: string; bytes: Buffer | null; thumb: string | null };
+
+/** One creator video's files: the metadata file's bytes (not parsed here: that is the caller's, in
+ *  turn), the video beside it and its thumbnail. `checkCopy` false = read it whatever was noted. */
+async function gatherVideo(ctx: ScanCtx, infoPath: string, checkCopy = true): Promise<Gathered<VideoFiles> | null> {
+	const mtime = await mtimeOf(infoPath);
+	if (mtime === null) return null;
+	const at: At = { infoPath, relInfo: rel(infoPath), mtime };
+	const known = settled(ctx, at, checkCopy, !ctx.full);
+	if (known) return known;
+	const base = path.basename(infoPath).slice(0, -INFO_SUFFIX.length);
+	const parent = path.dirname(infoPath);
+	const media = await firstExisting(ctx.list, parent, MEDIA_EXTS.map((e) => base + e));
+	if (!media) return { ...at, state: 'orphan' };
+	const bytes = await readBytes(infoPath);
+	const thumb = bytes === null ? null : await findThumb(ctx.list, parent, base, path.basename(media));
+	return { ...at, state: 'read', base, media, bytes, thumb };
 }
 
 /**
@@ -1210,8 +1681,8 @@ async function indexChannelDir(
 	preferredName: string | null,
 	genres: string | null
 ): Promise<void> {
-	const poster = await firstExisting(channelDir, POSTER_NAMES);
-	const fanart = await firstExisting(channelDir, FANART_NAMES);
+	const poster = await firstExisting(ctx.list, channelDir, POSTER_NAMES);
+	const fanart = await firstExisting(ctx.list, channelDir, FANART_NAMES);
 	const posterRel = poster ? rel(poster) : null;
 	const fanartRel = fanart ? rel(fanart) : null;
 	let name = cid;
@@ -1231,53 +1702,49 @@ async function indexChannelDir(
 	ctx.markSeen.run(cid, Date.now());
 	if (isNewChannel) applyNewChannelDefault(cid, lib.newPrivate);
 
-	for await (const infoPath of walkInfo(channelDir)) {
-		let mtime: number;
-		try {
-			mtime = (await fsp.stat(infoPath)).mtimeMs / 1000;
-		} catch {
-			continue;
+	const videos = gatherAhead(walkInfo(ctx.list, channelDir), (infoPath) => gatherVideo(ctx, infoPath));
+	for await (const gathered of videos) {
+		if (!gathered) continue; // the file went away between the listing and now
+		let v = gathered;
+		if (v.state === 'maybeCopy' && !(await ctx.shadowed(v.relInfo, v.mtime))) {
+			// Set aside before, but no longer a duplicate: read it now, in its turn.
+			const again = await gatherVideo(ctx, v.infoPath, false);
+			if (!again) continue;
+			v = again;
 		}
-		const relInfo = rel(infoPath);
-		const cached = ctx.existing.get(relInfo);
-		if (!ctx.full && cached && cached.mtime === mtime) {
-			ctx.seenVideos.add(cached.id);
+		if (v.state === 'cached') {
+			ctx.seenVideos.add(v.id);
 			foundAny = true;
-		} else if (!ctx.full && (await ctx.shadowed(relInfo, mtime))) {
+		} else if (v.state === 'maybeCopy') {
 			// A duplicate of a video another folder owns: nothing of this channel's (see `claim`).
-		} else {
-			const base = path.basename(infoPath).slice(0, -INFO_SUFFIX.length);
-			const parent = path.dirname(infoPath);
-			const media = await firstExisting(parent, MEDIA_EXTS.map((e) => base + e));
-			if (media) {
-				let info: Record<string, unknown> | null = null;
-				try {
-					info = JSON.parse(await fsp.readFile(infoPath, 'utf-8'));
-				} catch {
-					info = null;
-				}
-				const vidId = info ? String(info.id ?? base) : '';
-				const holder = info ? await ctx.claim(vidId, relInfo) : null;
-				if (holder) ctx.setAside(vidId, relInfo, mtime, holder);
-				if (info && !holder) {
-					const thumb = await findThumb(parent, base, path.basename(media));
-					batch.push(buildVideoRow(info, vidId, cid, media, thumb, infoPath, mtime));
-					ctx.seenVideos.add(vidId);
-					ctx.indexedIds.add(vidId);
-					ctx.counters.indexed++;
-					foundAny = true;
-					enriched = true;
-					name = asStr(info.channel) ?? asStr(info.uploader) ?? name;
-					url = asStr(info.channel_url) ?? asStr(info.uploader_url) ?? url;
-					ytId = asStr(info.channel_id) ?? ytId;
-					if (typeof info.channel_follower_count === 'number') {
-						followers = Math.trunc(info.channel_follower_count);
-					}
-				}
-			} else if (!metaDescription) {
-				// No media sibling: a channel metafile, if it says so (else just an orphan sidecar).
-				metaDescription = await channelMetaDescription(infoPath, mtime);
+		} else if (v.state === 'read') {
+			let info: Record<string, unknown> | null = null;
+			try {
+				info = v.bytes === null ? null : JSON.parse(v.bytes.toString('utf-8'));
+			} catch {
+				info = null;
 			}
+			const vidId = info ? String(info.id ?? v.base) : '';
+			const holder = info ? await ctx.claim(vidId, v.relInfo) : null;
+			if (holder) ctx.setAside(vidId, v.relInfo, v.mtime, holder);
+			if (info && !holder) {
+				batch.push(buildVideoRow(info, vidId, cid, v.media, v.thumb, v.infoPath, v.mtime));
+				ctx.seenVideos.add(vidId);
+				ctx.indexedIds.add(vidId);
+				ctx.counters.indexed++;
+				foundAny = true;
+				enriched = true;
+				name = asStr(info.channel) ?? asStr(info.uploader) ?? name;
+				url = asStr(info.channel_url) ?? asStr(info.uploader_url) ?? url;
+				ytId = asStr(info.channel_id) ?? ytId;
+				if (typeof info.channel_follower_count === 'number') {
+					followers = Math.trunc(info.channel_follower_count);
+				}
+			}
+			await ctx.breathe();
+		} else if (!metaDescription) {
+			// No media sibling: a channel metafile, if it says so (else just an orphan sidecar).
+			metaDescription = await channelMetaDescription(v.infoPath, v.mtime);
 		}
 		if (++ctx.counters.processed % BATCH === 0) {
 			if (batch.length) {
@@ -1301,9 +1768,9 @@ async function indexChannelDir(
 		let description = metaDescription;
 		if (!description) {
 			const showNfo = path.join(channelDir, 'tvshow.nfo');
-			if (await isFile(showNfo)) {
+			if (await fileIn(ctx.list, channelDir, 'tvshow.nfo')) {
 				try {
-					description = xmlTag(await fsp.readFile(showNfo, 'utf-8'), 'plot')?.trim() || null;
+					description = xmlTag(await disk(() => fsp.readFile(showNfo, 'utf-8')), 'plot')?.trim() || null;
 				} catch {
 					/* unreadable: no description */
 				}
@@ -1319,16 +1786,15 @@ async function indexChannelDir(
  * or the `SxxExx` filename (fallback); season/episode posters + `-thumb.jpg` come from local images.
  */
 async function indexSeries(lib: Library, ctx: ScanCtx): Promise<void> {
-	const showDirs = (await fsp.readdir(lib.root, { withFileTypes: true }))
-		.filter((e) => e.isDirectory())
-		.map((e) => e.name)
-		.sort();
+	const showDirs = filesAndDirs(await rootListing(ctx.list, lib.root)).dirs;
+	ctx.plan(lib, showDirs.length);
 
 	for (const showName of showDirs) {
+		ctx.enter(lib, showName);
 		const showDir = path.join(lib.root, showName);
 		const seriesId = 'series:' + showName; // namespaced so it can't collide with a channel id
-		const poster = await firstExisting(showDir, POSTER_NAMES);
-		const fanart = await firstExisting(showDir, FANART_NAMES);
+		const poster = await firstExisting(ctx.list, showDir, POSTER_NAMES);
+		const fanart = await firstExisting(ctx.list, showDir, FANART_NAMES);
 		const posterRel = poster ? rel(poster) : null;
 		const fanartRel = fanart ? rel(fanart) : null;
 
@@ -1338,9 +1804,10 @@ async function indexSeries(lib: Library, ctx: ScanCtx): Promise<void> {
 		let showPlot: string | null = null;
 		let showCredits: StoredCredits | null = null;
 		const showNfo = path.join(showDir, 'tvshow.nfo');
-		if (await isFile(showNfo)) {
+		const hasShowNfo = await fileIn(ctx.list, showDir, 'tvshow.nfo');
+		if (hasShowNfo) {
 			try {
-				const xml = await fsp.readFile(showNfo, 'utf-8');
+				const xml = await disk(() => fsp.readFile(showNfo, 'utf-8'));
 				name = xmlTag(xml, 'title') ?? showName;
 				// Genres live on the CHANNEL (the show) for the shows-grid filter — never exploded onto
 				// episodes, which would flood /tag pages with every episode of every drama.
@@ -1358,9 +1825,10 @@ async function indexSeries(lib: Library, ctx: ScanCtx): Promise<void> {
 		// season/episode show: its "episodes" are uploads numbered by date, and the sidecar carries the
 		// real title, upload date, description, tags and counts. Index it through the channel path —
 		// same video ids as a Channels library, so the library type a user picks doesn't matter.
-		if (!(await walkInfo(showDir).next()).done) {
-			const nfoTitle = (await isFile(showNfo)) ? name : null;
+		if (!(await walkInfo(ctx.list, showDir).next()).done) {
+			const nfoTitle = hasShowNfo ? name : null;
 			await indexChannelDir(lib, ctx, seriesId, showDir, nfoTitle === showName ? null : nfoTitle, showGenres);
+			ctx.step(lib);
 			await tick();
 			continue;
 		}
@@ -1376,58 +1844,55 @@ async function indexSeries(lib: Library, ctx: ScanCtx): Promise<void> {
 		ctx.setChannelCredits.run({ id: seriesId, c: showCredits ? JSON.stringify(showCredits) : null });
 
 		let foundAny = false;
+		let batchedAny = false; // an episode of this show was read (not merely found unchanged)
 		let batch: Row[] = [];
 
-		for await (const media of walkMedia(showDir)) {
-			const parent = path.dirname(media);
-			const base = path.parse(media).name;
-			const nfoPath = path.join(parent, base + NFO_SUFFIX);
-			const hasNfo = await isFile(nfoPath);
-			const sidecar = hasNfo ? nfoPath : media; // what we track for the incremental mtime skip
-
-			let mtime: number;
-			try {
-				mtime = (await fsp.stat(sidecar)).mtimeMs / 1000;
-			} catch {
-				continue;
+		const episodes = gatherAhead(walkMedia(ctx.list, showDir), (media) => gatherEpisode(ctx, media));
+		for await (const gathered of episodes) {
+			if (!gathered) continue; // the file went away between the listing and now
+			let e = gathered;
+			if (e.state === 'maybeCopy' && !(await ctx.shadowed(e.relInfo, e.mtime))) {
+				// Set aside before, but no longer a duplicate: read it now, in its turn.
+				const again = await gatherEpisode(ctx, e.media, false);
+				if (!again) continue;
+				e = again;
 			}
-			const relSidecar = rel(sidecar);
-			const cached = ctx.existing.get(relSidecar);
-			if (!ctx.full && cached && cached.mtime === mtime) {
-				ctx.seenVideos.add(cached.id);
+			if (e.state === 'cached') {
+				ctx.seenVideos.add(e.id);
 				foundAny = true;
-			} else if (!ctx.full && (await ctx.shadowed(relSidecar, mtime))) {
-				// A duplicate of an episode another folder owns (see `claim`).
-			} else {
+			} else if (e.state === 'read') {
+				const relSidecar = e.relInfo;
 				let meta: EpisodeMeta | null = null;
-				if (hasNfo) {
+				if (e.bytes !== null) {
 					try {
-						meta = parseEpisodeNfo(await fsp.readFile(nfoPath, 'utf-8'));
+						meta = parseEpisodeNfo(e.bytes.toString('utf-8'));
 					} catch {
 						meta = null;
 					}
 				}
-				const fname = parseEpisodeFilename(base);
-				let id = meta?.tvdbId ? 'tvdb-' + meta.tvdbId : pathId(rel(media));
+				const fname = parseEpisodeFilename(e.base);
+				let id = meta?.tvdbId ? 'tvdb-' + meta.tvdbId : pathId(rel(e.media));
 				let holder = await ctx.claim(id, relSidecar);
 				if (holder && meta?.tvdbId && isAnotherEpisode(holder, fname)) {
 					// Two DIFFERENT episodes whose metadata carries one id (the owner's library has
 					// neighbouring episodes like that). Both are real, so this one is listed under an
 					// id made from its own file instead of standing aside as a copy.
-					id = pathId(rel(media));
+					id = pathId(rel(e.media));
 					holder = await ctx.claim(id, relSidecar);
 				}
 				if (holder) {
-					ctx.setAside(id, relSidecar, mtime, holder);
+					ctx.setAside(id, relSidecar, e.mtime, holder);
 				} else {
-					const thumb = await findThumb(parent, base, path.basename(media));
-					batch.push(buildEpisodeRow(meta, fname, id, seriesId, media, thumb, sidecar, mtime));
+					batch.push(buildEpisodeRow(meta, fname, id, seriesId, e.media, e.thumb, e.infoPath, e.mtime));
+					batchedAny = true;
 					ctx.seenVideos.add(id);
 					ctx.indexedIds.add(id);
 					ctx.counters.indexed++;
 					foundAny = true;
 				}
+				await ctx.breathe();
 			}
+			// (else: a duplicate of an episode another folder owns, see `claim`)
 			if (++ctx.counters.processed % BATCH === 0) {
 				if (batch.length) {
 					ctx.upsertBatch(batch);
@@ -1443,9 +1908,37 @@ async function indexSeries(lib: Library, ctx: ScanCtx): Promise<void> {
 			ctx.enrichChannel.run({
 				id: seriesId, name, kind: 'series', lib: lib.id, yt: null, url: null, fc: null, poster: posterRel, fanart: fanartRel, genres: showGenres
 			});
+			// For the progress card: the show, once, when this scan read any of its episodes.
+			if (posterRel && batchedAny) ctx.found('poster', seriesId, name);
 		}
+		ctx.step(lib);
 		await tick();
 	}
+}
+
+type EpisodeFiles = { media: string; base: string; bytes: Buffer | null; thumb: string | null };
+
+/** One episode's files: its `.nfo` when it has one (the bytes, parsed by the caller in turn; null when
+ *  there is none or it cannot be read) and its thumbnail. What is tracked for changes is the `.nfo`,
+ *  else the video itself. A `maybeCopy` answer carries the video's path so it can be asked again. */
+async function gatherEpisode(
+	ctx: ScanCtx,
+	media: string,
+	checkCopy = true
+): Promise<(Gathered<EpisodeFiles> & { media: string }) | null> {
+	const parent = path.dirname(media);
+	const base = path.parse(media).name;
+	const nfoPath = path.join(parent, base + NFO_SUFFIX);
+	const hasNfo = await fileIn(ctx.list, parent, base + NFO_SUFFIX);
+	const sidecar = hasNfo ? nfoPath : media; // what we track for the incremental mtime skip
+	const mtime = await mtimeOf(sidecar);
+	if (mtime === null) return null;
+	const at: At = { infoPath: sidecar, relInfo: rel(sidecar), mtime };
+	const known = settled(ctx, at, checkCopy, !ctx.full);
+	if (known) return { ...known, media };
+	const bytes = hasNfo ? await readBytes(nfoPath) : null;
+	const thumb = await findThumb(ctx.list, parent, base, path.basename(media));
+	return { ...at, state: 'read', media, base, bytes, thumb };
 }
 
 /**
@@ -1466,45 +1959,39 @@ async function indexMovies(lib: Library, ctx: ScanCtx): Promise<void> {
 	ctx.markSeen.run(chanId, Date.now());
 	if (isNew) applyNewChannelDefault(chanId, lib.newPrivate);
 
-	let entries: fs.Dirent[];
-	try {
-		entries = await fsp.readdir(lib.root, { withFileTypes: true });
-	} catch {
-		return;
-	}
-	const movieDirs = entries.filter((e) => e.isDirectory()).map((e) => e.name).sort();
-	const looseFiles = entries
-		.filter((e) => e.isFile() && MEDIA_EXTS.includes(path.extname(e.name).toLowerCase()))
-		.map((e) => e.name)
-		.sort();
+	const top = await ctx.list(lib.root);
+	if (!top) return;
+	const { dirs, loose } = movieEntries(top);
+	// A folder per film first, then films lying loose in the library's own folder. For those only
+	// `<base>-poster` style art may attach: a folder-level poster.jpg would claim every loose film.
+	const jobs: MovieJob[] = [
+		...dirs.map((d) => ({ dir: path.join(lib.root, d), media: null, genericArtOk: true })),
+		...loose.map((f) => ({ dir: lib.root, media: path.join(lib.root, f), genericArtOk: false }))
+	];
+	ctx.plan(lib, jobs.length);
 
 	let foundAny = false;
 	let batch: Row[] = [];
 
-	const one = async (dir: string, media: string, genericArtOk: boolean): Promise<void> => {
-		const base = path.parse(media).name;
-		const nfoPath = await firstExisting(dir, [MOVIE_NFO, base + NFO_SUFFIX]);
-		const sidecar = nfoPath ?? media; // what we track for the incremental mtime skip
-		let mtime: number;
-		let mediaMtimeS: number;
-		try {
-			mtime = (await fsp.stat(sidecar)).mtimeMs / 1000;
-			mediaMtimeS = (await fsp.stat(media)).mtimeMs / 1000;
-		} catch {
-			return;
+	for await (const gathered of gatherAhead(jobs, (job) => gatherMovie(ctx, job))) {
+		if (gathered) ctx.enter(lib, path.basename(gathered.job.media ?? gathered.job.dir));
+		ctx.step(lib);
+		if (!gathered) continue; // a folder with no film in it, or the file went away
+		let m = gathered;
+		if (m.state === 'maybeCopy' && !(await ctx.shadowed(m.relInfo, m.mtime))) {
+			// Set aside before, but no longer a duplicate: read it now, in its turn.
+			const again = await gatherMovie(ctx, m.job, false);
+			if (!again) continue;
+			m = again;
 		}
-		const relSidecar = rel(sidecar);
-		const cached = ctx.existing.get(relSidecar);
-		if (!ctx.full && !ctx.reparseMovies && cached && cached.mtime === mtime) {
-			ctx.seenVideos.add(cached.id);
+		if (m.state === 'cached') {
+			ctx.seenVideos.add(m.id);
 			foundAny = true;
-		} else if (!ctx.full && !ctx.reparseMovies && (await ctx.shadowed(relSidecar, mtime))) {
-			// A second copy of a movie another folder owns (see `claim`).
-		} else {
+		} else if (m.state === 'read') {
 			let meta: MovieMeta | null = null;
-			if (nfoPath) {
+			if (m.bytes !== null) {
 				try {
-					meta = parseMovieNfo(await fsp.readFile(nfoPath, 'utf-8'));
+					meta = parseMovieNfo(m.bytes.toString('utf-8'));
 				} catch {
 					meta = null;
 				}
@@ -1513,24 +2000,25 @@ async function indexMovies(lib: Library, ctx: ScanCtx): Promise<void> {
 				? 'tmdb-' + meta.tmdbId
 				: meta?.imdbId
 					? 'imdb-' + meta.imdbId
-					: pathId(rel(media));
-			const holder = await ctx.claim(id, relSidecar);
+					: pathId(rel(m.media));
+			const holder = await ctx.claim(id, m.relInfo);
 			if (holder) {
-				ctx.setAside(id, relSidecar, mtime, holder);
+				ctx.setAside(id, m.relInfo, m.mtime, holder);
 			} else {
-				const fname = parseMovieFilename(base);
-				const art = await movieArt(dir, base, genericArtOk);
+				const fname = parseMovieFilename(m.base);
 				// Durable dateAdded: record on first sight (seed = the media file's mtime — best backfill
 				// estimate), then always read the FROZEN value back for the feed/"added" ordering.
-				ctx.markVideoSeen.run(id, Math.trunc(mediaMtimeS * 1000));
-				const addedSec = ((ctx.getVideoSeen.get(id) as { t: number } | undefined)?.t ?? mediaMtimeS * 1000) / 1000;
-				batch.push(buildMovieRow(meta, fname, id, chanId, media, addedSec, art, sidecar, mtime));
+				ctx.markVideoSeen.run(id, Math.trunc(m.mediaMtimeS * 1000));
+				const addedSec = ((ctx.getVideoSeen.get(id) as { t: number } | undefined)?.t ?? m.mediaMtimeS * 1000) / 1000;
+				batch.push(buildMovieRow(meta, fname, id, chanId, m.media, addedSec, m.art, m.infoPath, m.mtime));
 				ctx.seenVideos.add(id);
 				ctx.indexedIds.add(id);
 				ctx.counters.indexed++;
 				foundAny = true;
 			}
+			await ctx.breathe();
 		}
+		// (else: a second copy of a movie another folder owns, see `claim`)
 		if (++ctx.counters.processed % BATCH === 0) {
 			if (batch.length) {
 				ctx.upsertBatch(batch);
@@ -1539,18 +2027,6 @@ async function indexMovies(lib: Library, ctx: ScanCtx): Promise<void> {
 			ctx.onBatch(lib);
 			await tick();
 		}
-	};
-
-	for (const dirName of movieDirs) {
-		const dir = path.join(lib.root, dirName);
-		const media = await mainFeature(dir);
-		if (media) await one(dir, media, true);
-	}
-	for (const f of looseFiles) {
-		if (NON_FEATURE.test(path.parse(f).name)) continue;
-		// Library-ROOT files: only `<base>-poster` style art may attach (a folder-level poster.jpg
-		// here would wrongly claim every loose movie).
-		await one(lib.root, path.join(lib.root, f), false);
 	}
 
 	if (batch.length) ctx.upsertBatch(batch);
@@ -1575,17 +2051,87 @@ async function indexMovies(lib: Library, ctx: ScanCtx): Promise<void> {
 	await tick();
 }
 
+/** One entry at the top of a movies library: a film's folder (`media` null until its main file is
+ *  picked) or a film lying loose in the library's own folder. */
+type MovieJob = { dir: string; media: string | null; genericArtOk: boolean };
+type MovieFiles = {
+	media: string;
+	base: string;
+	mediaMtimeS: number;
+	bytes: Buffer | null;
+	art: { poster: string | null; fanart: string | null };
+};
+
+/** One film's files: the main video, its `.nfo` when it has one (the bytes, parsed by the caller in
+ *  turn) and its art. What is tracked for changes is the `.nfo`, else the video itself. */
+async function gatherMovie(
+	ctx: ScanCtx,
+	job: MovieJob,
+	checkCopy = true
+): Promise<(Gathered<MovieFiles> & { job: MovieJob }) | null> {
+	const media = job.media ?? (await mainFeature(ctx.list, job.dir));
+	if (!media) return null;
+	const base = path.parse(media).name;
+	const nfoPath = await firstExisting(ctx.list, job.dir, [MOVIE_NFO, base + NFO_SUFFIX]);
+	const sidecar = nfoPath ?? media; // what we track for the incremental mtime skip
+	const mtime = await mtimeOf(sidecar);
+	const mediaMtimeS = mtime === null ? null : await mtimeOf(media);
+	if (mtime === null || mediaMtimeS === null) return null;
+	const at: At = { infoPath: sidecar, relInfo: rel(sidecar), mtime };
+	const known = settled(ctx, at, checkCopy, !ctx.full && !ctx.reparseMovies);
+	if (known) return { ...known, job };
+	const bytes = nfoPath ? await readBytes(nfoPath) : null;
+	const art = await movieArt(ctx.list, job.dir, base, job.genericArtOk);
+	return { ...at, state: 'read', job, media, base, mediaMtimeS, bytes, art };
+}
+
 // --- scan orchestration: a lock + last-run state for status + auto-rescan ------
 
 let _scanning = false;
 let _last: ScanStats | null = null;
 let _lastError: string | null = null;
 let _progress: ScanProgress | null = null;
-/** Latched rerun: a runScan that collides with a running scan queues EXACTLY ONE follow-up (full
- *  flags OR-ed) instead of being silently dropped — otherwise adding several libraries in quick
- *  succession indexed only the first (each add fires a background rescan; the rest hit the lock and
- *  vanished, leaving the LAST-added library invisible until the interval rescan). */
-let _pendingFull: boolean | null = null;
+/** Latched rerun: a runScan that collides with a running scan queues EXACTLY ONE follow-up (what
+ *  each asked to re-read, merged) instead of being silently dropped — otherwise adding several
+ *  libraries in quick succession indexed only the first (each add fires a background rescan; the
+ *  rest hit the lock and vanished, leaving the LAST-added library invisible until the interval
+ *  rescan). */
+let _pending: { reread: Reread; why: string[] } | null = null;
+
+/** Two requests as one scan: everything if either wants everything, else the libraries either
+ *  names; a request that names none (even an empty list) still counts as asked for on purpose. */
+export function mergeReread(a: Reread, b: Reread): Reread {
+	if (a === true || b === true) return true;
+	if (a === false) return b;
+	if (b === false) return a;
+	return [...new Set([...a, ...b])];
+}
+
+/** One line every HEARTBEAT_MS while a scan runs: where it is, how much it has read, how fast over
+ *  the last interval, and a plain statement when nothing moved. With the per-library lines this is
+ *  what tells a slow disk from a scan that reads more than it should. Returns the stop function. */
+function heartbeat(startedAt: number): () => void {
+	let last = { at: startedAt, bytes: 0, videos: 0, ops: 0 };
+	const timer = setInterval(() => {
+		const p = _progress;
+		const lib = p?.libraries.find((l) => l.state === 'scanning');
+		const now = { at: Date.now(), bytes: diskStats.bytes, videos: p?.videos ?? 0, ops: diskStats.ops };
+		const where = lib
+			? `reading ${lib.name}, folder ${Math.min(lib.done + 1, lib.total)} of ${lib.total}` +
+				(lib.current ? ` ("${lib.current}")` : '')
+			: 'finishing up';
+		const rate = ((now.bytes - last.bytes) * 1000) / Math.max(1, now.at - last.at);
+		const stuck = now.videos === last.videos && now.bytes === last.bytes && now.ops === last.ops;
+		console.log(
+			`[mytview] scan: ${secs(now.at - startedAt)}s in, ${where}; ${now.videos} items so far, ` +
+				`${byteSize(now.bytes)} read (${byteSize(rate)}/s lately)` +
+				(stuck ? '; NOTHING has moved since the last line: the disk is not answering' : '')
+		);
+		last = now;
+	}, HEARTBEAT_MS);
+	timer.unref();
+	return () => clearInterval(timer);
+}
 /** Monotonic count of completed scans that CHANGED something (indexed or pruned > 0) — clients
  *  invalidate their cached loads when it moves, catching even scans too fast for their poll to see
  *  in the `scanning` flag. */
@@ -1666,21 +2212,43 @@ async function warmImageCache(onlyIds?: string[]): Promise<void> {
 }
 
 /** Run a scan unless one is already in progress — in which case a single follow-up is QUEUED (see
- *  _pendingFull) and null returns immediately. Returns stats, or null if queued/failed. */
-export async function runScan(full = false): Promise<ScanStats | null> {
+ *  _pending) and null returns immediately. Returns stats, or null if queued/failed. `why` is who
+ *  asked, for the log: "why did it start indexing again?" should be answerable from one line.
+ *
+ *  `queue: false` is for the INTERVAL timer: its scan is "look again in case something changed", and
+ *  when a scan is already running that is happening anyway, so it is dropped (the next tick will
+ *  look). Queued, it made every first index longer than it needed to be: the timer fired during the
+ *  nine-minute first scan and a second full walk of the library started the moment it ended. A scan
+ *  somebody ASKED for (a library added or edited, the Rescan button) still queues: it exists because
+ *  something changed that the running scan may already have walked past. */
+export async function runScan(
+	reread: Reread = false,
+	opts: { queue?: boolean; why?: string } = {}
+): Promise<ScanStats | null> {
+	const why = opts.why ?? '';
 	if (_scanning) {
-		_pendingFull = (_pendingFull ?? false) || full;
-		console.log('[mytview] scan: requested while one is running — queued a follow-up');
+		if (opts.queue === false) {
+			console.log(`[mytview] scan: ${why || 'a rescan'} skipped, a scan is already running`);
+			return null;
+		}
+		_pending = {
+			reread: _pending ? mergeReread(_pending.reread, reread) : reread,
+			why: [...(_pending?.why ?? []), ...(why ? [why] : [])]
+		};
+		console.log(`[mytview] scan: requested while one is running${why ? ` (${why})` : ''} — queued a follow-up`);
 		return null;
 	}
 	_scanning = true;
+	_progress = null; // never a previous scan's numbers, not even for the first poll
+	const stopHeartbeat = heartbeat(Date.now());
 	try {
-		_last = await scan(full);
+		_last = await scan(reread, why);
 		_lastError = null;
 		if (_last.indexed > 0 || _last.pruned > 0) _seq++;
 		console.log(
 			`[mytview] scan: done — ${_last.videos} videos (${_last.indexed} parsed, ${_last.pruned} pruned)` +
-				`${_last.pruneSkipped ? ' [prune SKIPPED — safety valve]' : ''} in ${_last.elapsed_s}s`
+				`${_last.pruneSkipped ? ' [prune SKIPPED — safety valve]' : ''} in ${_last.elapsed_s}s; ` +
+				`${diskStats.files} files read (${byteSize(diskStats.bytes)}), ${diskStats.ops} disk operations`
 		);
 		// Prebake image variants only when the scan actually (re)parsed something — an idle interval
 		// rescan (indexed 0) skips even the stat sweep.
@@ -1691,13 +2259,14 @@ export async function runScan(full = false): Promise<ScanStats | null> {
 		console.error('[mytview] scan failed:', _lastError);
 		return null;
 	} finally {
+		stopHeartbeat();
 		_scanning = false;
 		_progress = null;
-		if (_pendingFull != null) {
-			const f = _pendingFull;
-			_pendingFull = null;
-			console.log(`[mytview] scan: running the queued follow-up${f ? ' (full)' : ''}`);
-			void runScan(f);
+		if (_pending != null) {
+			const next = _pending;
+			_pending = null;
+			console.log('[mytview] scan: running the queued follow-up');
+			void runScan(next.reread, { why: next.why.join('; ') || 'a request made during the last scan' });
 		}
 	}
 }

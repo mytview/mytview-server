@@ -10,15 +10,17 @@
  * Prefs live in `state.db` (durable, keyed by the index-db channel_id — survives rescans), and
  * that db is ATTACHed as `state` on the index connection, so the predicate joins in one query.
  */
-import { stateDb } from './state';
+import { stateDb, onStateReplaced } from './state';
 import { db } from './db';
 import { ALLOW_INVITES } from './config';
 
 type UserLike = { id: number } | null | undefined;
 
 // The owner is the first account (bootstrap; see ALLOW_SIGNUP=invite). No roles beyond that today.
-// Cached once resolved — the first user never changes.
+// Cached once resolved — the first user never changes, except when a restore replaces the accounts
+// (backup.ts), which is when it is read again.
 let _ownerId: number | null = null;
+onStateReplaced(() => (_ownerId = null));
 export function ownerId(): number | null {
 	if (_ownerId != null) return _ownerId;
 	const row = stateDb().prepare('SELECT id FROM users ORDER BY id LIMIT 1').get() as

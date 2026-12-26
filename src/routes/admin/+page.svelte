@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import ThemePicker from '$lib/components/ThemePicker.svelte';
+	import LayoutPicker from '$lib/components/LayoutPicker.svelte';
 	import type { PageData, ActionData } from './$types';
 
 	let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -60,7 +62,44 @@
 			{data.federation.sharing} sharing to · {data.federation.consuming} consuming from
 		</p>
 	</a>
+
+	<a href="/admin/backup" class={card}>
+		<h2 class="font-semibold">Backup</h2>
+		<p class="mt-0.5 text-[13px] text-muted">
+			Download everything this server knows, or put a backup back. Also how you move to another
+			server.
+		</p>
+		<p class="mt-2 font-mono text-[11px] text-faint">
+			{data.backup.copies === 0
+				? 'no copy kept by the server yet'
+				: `${data.backup.copies} cop${data.backup.copies === 1 ? 'y' : 'ies'} kept by the server`}
+		</p>
+	</a>
 </div>
+
+<section class="mt-6 rounded-xl border border-line p-4">
+	<h2 class="font-semibold">Appearance</h2>
+	<p class="mt-0.5 mb-4 max-w-[70ch] text-[13px] text-muted">
+		The theme of this server on the web and how its pages are arranged: the sign-in and share pages,
+		and every account that has not picked its own on
+		<a href="/account" class="text-base-content underline hover:text-primary">Account</a>. The apps
+		keep their own look.
+	</p>
+	<div class="max-w-xl">
+		<ThemePicker
+			action="?/theme"
+			value={data.appearance.theme}
+			error={form && 'themeError' in form ? form.themeError : ''}
+		/>
+		<div class="mt-5 border-t border-line-soft pt-5">
+			<LayoutPicker
+				action="?/layout"
+				value={data.appearance.layout}
+				error={form && 'layoutError' in form ? form.layoutError : ''}
+			/>
+		</div>
+	</div>
+</section>
 
 <!-- Maintenance: the heavy rescan lives HERE, not one click from every page in the avatar menu. -->
 <section class="mt-6 rounded-xl border border-line p-4">
@@ -79,7 +118,7 @@
 				>{data.scan.scanning ? 'Scanning…' : 'Full rescan'}</button
 			>
 		</form>
-		{#if form?.ok}
+		{#if form && 'ok' in form}
 			<span class="font-mono text-[11px] text-primary">Full rescan started — it runs in the background.</span>
 		{:else if data.scan.last}
 			<span class="font-mono text-[11px] text-faint">

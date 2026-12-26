@@ -13,6 +13,7 @@ install sets nothing. A blank value counts as unset (from 0.4.10).
 | `ALLOW_INVITES` | `owner` | `owner` or `all`. |
 | `SCAN_ON_START` | `true` | Scan when the server starts. |
 | `SCAN_INTERVAL` | `5` | Minutes between incremental rescans; `0` disables. |
+| `UV_THREADPOOL_SIZE` | `16` | Node's threads for file operations (a Node setting, set by the image's start script). A library scan reads up to half of them at once, the rest stay free for people watching. |
 | `TRANSCODE_HWACCEL` | `0` | `1` = Intel VAAPI encoding (needs `/dev/dri`; amd64 only). Falls back to CPU by itself. |
 | `HLS_DIR` | `/transcodes/hls` | Segment scratch. `off` disables live transcoding. |
 | `HLS_MAX_SESSIONS` | `3`, `6` with a working GPU | Simultaneous encodes. |

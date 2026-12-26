@@ -15,7 +15,7 @@
  *   pushed (PMS ignores time<minimumProgressTime and time=0 entirely).
  */
 import { db } from './db';
-import { stateDb, appMetaGet, appMetaSet } from './state';
+import { stateDb, appMetaGet, appMetaSet, onStateReplaced } from './state';
 import { saveWatch } from './watch';
 import {
 	pmsSections,
@@ -211,6 +211,11 @@ export interface PlexSyncStats {
 
 let _syncing = false;
 let _last: PlexSyncStats | null = null;
+// After a restore (backup.ts) the links are the backup's: sync on the next tick, as after a start.
+onStateReplaced(() => {
+	_lastAuto = 0;
+	_last = null;
+});
 
 export function plexSyncStatus(): { syncing: boolean; last: PlexSyncStats | null } {
 	return { syncing: _syncing, last: _last };

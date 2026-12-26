@@ -172,7 +172,7 @@
 			{/if}
 			{#if credits?.certification}
 				<span class="text-faint">·</span>
-				<span class="rounded border border-line px-1.5 py-px text-[11px]" title="Age rating"
+				<span class="rounded-sm border border-line px-1.5 py-px text-[11px]" title="Age rating"
 					>{credits.certification}</span
 				>
 			{/if}
@@ -226,7 +226,7 @@
 		{#if v.description}
 			<div class="mt-5 max-w-[78ch]">
 				<div
-					class="leading-relaxed whitespace-pre-wrap text-[14px] text-neutral-300 {descOpen
+					class="leading-relaxed whitespace-pre-wrap text-[14px] text-base-content/90 {descOpen
 						? ''
 						: 'line-clamp-6'}"
 				>
