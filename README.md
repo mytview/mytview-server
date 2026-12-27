@@ -90,7 +90,7 @@ Every detail is in [Libraries and formats](https://mytview.com/docs/configuratio
 - **Subtitles and audio tracks** from `.srt` and `.vtt` files or from text tracks inside the file.
   Image-based subtitles (PGS, VobSub) are not supported.
   [Subtitles](https://mytview.com/docs/configuration/subtitles/)
-- **Share links** for a single video, with an expiry and a view cap.
+- **Share links** for a single video, with an expiry, a view cap and an optional password.
   [Share links](https://mytview.com/docs/configuration/share-links/)
 - **Federation.** Pair with other MytView servers to share a show or a whole library with another
   household. Their catalogue merges into your libraries, and video streams directly from the

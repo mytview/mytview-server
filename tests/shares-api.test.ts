@@ -16,7 +16,9 @@ const { addLibrary } = await import('../src/lib/server/libraries');
 const { createUser } = await import('../src/lib/server/auth');
 const { db } = await import('../src/lib/server/db');
 const { setChannelPrivate } = await import('../src/lib/server/visibility');
-const { getShare, shareGrantsMedia, shareState, shareable } = await import('../src/lib/server/share');
+const { getShare, shareGrantsMedia: grants, shareState, shareable } = await import('../src/lib/server/share');
+/** The grant for a browser that holds no cookie of the link (`_counted` is always false here). */
+const shareGrantsMedia = (token: string, videoId: string, _counted: false) => grants(token, videoId, { get: () => undefined });
 const { verifyMedia } = await import('../src/lib/server/mediaToken');
 const { handle } = await import('../src/hooks.server');
 const sharesRoute = await import('../src/routes/api/v1/shares/+server');

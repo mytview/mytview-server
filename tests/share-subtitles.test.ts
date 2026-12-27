@@ -15,7 +15,15 @@ const env = tempEnv();
 const { scan } = await import('../src/lib/server/indexer');
 const { addLibrary } = await import('../src/lib/server/libraries');
 const { createUser } = await import('../src/lib/server/auth');
-const { createShare, shareGrantsMedia } = await import('../src/lib/server/share');
+const { createShare, getShare, shareGrantsMedia: grants, viewCookie, viewProof } = await import('../src/lib/server/share');
+
+/** The grant as these cases ask it: `counted` = the browser holds what the /s page gives a viewer it
+ *  counted (the view proof, in the cookie named after the link). */
+const shareGrantsMedia = (token: string, videoId: string, counted: boolean) => {
+	const s = counted ? getShare(token) : null;
+	const held: Record<string, string> = s ? { [viewCookie(token)]: viewProof(s) } : {};
+	return grants(token, videoId, { get: (n: string) => held[n] });
+};
 
 let shared: string; // token for vid1, uncapped
 let capped: string; // token for vid1, single-use

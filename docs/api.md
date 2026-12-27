@@ -624,24 +624,29 @@ All scoped to the caller's own `user_id`: you can only ever see/kill your **own*
   repeat them.
 - A server older than this answers `404`.
 
-### §Share links (added 2026-12-22, capability `sharelinks`)
+### §Share links (added 2026-12-22, capability `sharelinks`; password, reuse and "one tap" 2026-12-26, capability `sharepassword`)
 A share link is a public address (`/s/<token>`) that plays ONE video for someone without an account, with
-an expiry and an optional view limit: the same links the web's Share dialog makes, under the same rules.
+an expiry, an optional view limit and an optional password: the same links the web's Share dialog makes,
+under the same rules.
 Any signed-in account may share a video it can see. A link is its creator's: the list returns only the
 caller's links and only the caller can revoke one. Gate the native UI on the `sharelinks` capability
 (absent = open the web `/shares` page through the punch-out instead), and the per-video control on
 `canShare` from `GET /api/v1/videos/[id]`.
 
-- `POST /api/v1/shares` body `{ videoId, ttl?, maxUses? }` → `201` + **ShareLink**.
+- `POST /api/v1/shares` body `{ videoId, ttl?, maxUses?, password?, reuse? }` → **ShareLink** plus
+  `reused`: `201` and `reused: false` for a link made by this request, `200` and `reused: true` for one
+  the caller already had (only when `reuse` was sent, see "One tap").
   `ttl` is one of `1h | 24h | 7d | 30d | never` (default `7d`); `maxUses` is `1`, `5` or `null`
-  (unlimited, the default). **Strict: a value that is present but not one of these is a `400`**, never a
-  silent default, so a mangled body cannot mint a link that never expires. `404` for a video the caller
-  cannot see (or an unknown id: the same answer, so ids cannot be probed); `400` for a video that cannot
-  be shared (a federated one: the link would serve the peer's file to the public).
+  (unlimited, the default); `password` is a string of 4 to 128 characters, or `null` for none; `reuse` is
+  a boolean. **Strict: a value that is present but not one of these is a `400`**, never a silent default,
+  so a mangled body cannot mint a link that never expires, or one without the password it was meant to
+  have. `404` for a video the caller cannot see (or an unknown id: the same answer, so ids cannot be
+  probed); `400` for a video that cannot be shared (a federated one: the link would serve the peer's file
+  to the public).
 - `GET /api/v1/shares` → `{ items: [ShareLink] }`, the caller's links, newest first, dead ones included.
 - `DELETE /api/v1/shares/[token]` → `{ ok: true }`; `404` when the token is unknown or someone else's.
 
-**ShareLink:** `{ token, url, videoId, videoTitle, thumb, createdAt, expiresAt, maxUses, usedCount, state }`.
+**ShareLink:** `{ token, url, videoId, videoTitle, thumb, createdAt, expiresAt, maxUses, hasPassword, usedCount, state }`.
 `url` is ABSOLUTE and ready to hand to someone else (built on the server's external address, see
 `origin.ts`): pass it to the platform share sheet as is, never rebuild it from the base URL.
 `createdAt`/`expiresAt` are epoch milliseconds (`expiresAt: null` = never); `maxUses: null` = unlimited.
@@ -649,10 +654,54 @@ caller's links and only the caller can revoke one. Gate the native UI on the `sh
 there is no art or the caller can no longer see the video (a link outlives a later visibility change
 by design, its artwork does not). **`state`** is the server's verdict, so no client compares dates:
 `live`, `expired` (past its date) or `spent` (every allowed view counted: a new viewer is refused,
-one already counted keeps watching). Treat an unknown value as `live`.
+one already counted keeps watching). Treat an unknown value as `live`. `hasPassword` says whether the
+link asks for one; the password itself is never returned by any route (the server keeps a hash), so the
+client that made the link is the one place its maker can still read it.
 
 A share token grants the public viewer and that one video's media, nothing else: it is not a session
 and does not open `/api/v1`.
+
+**Password (capability `sharepassword`).** With one, the link alone is not enough to watch. Until the
+password is entered the public page shows what the link is and nothing more: the title, the channel or
+show it is from and the preview picture, on the page and in a chat app's card. There is no description,
+no player, no stream or caption address, and no view is counted. The stream, the captions and the
+artwork by id are refused the same way; the preview picture (`/s/<token>/image`) is the one thing a
+locked link serves. Entering the password unlocks that browser only. Five wrong tries in a row lock the
+link's form for 15 minutes, counted per link, so the limit cannot be passed by coming from another
+address. (Until 2026-12-27 a locked link showed nothing at all; a card with no picture and no title
+made a shared video look broken, and the password is there to decide who watches.)
+- **Offer the password field ONLY when the server lists `sharepassword`.** A server without it ignores
+  the field and answers with an open link, with no error to notice.
+- **Check the answer anyway:** a link that was asked for with a password and comes back without
+  `hasPassword: true` is revoked at once (`DELETE`) and reported to the person as a failure. It must
+  never reach the share sheet.
+- Show the password as typed (its maker has to read it to somebody) and keep it on screen with the made
+  link, with its own copy action: it has to travel some other way than the link did, and it cannot be
+  fetched again.
+
+**One tap (client rule, added 2026-12-26).** The default action of a video's share control makes no
+stop at a form: it sends `POST /api/v1/shares` with `{ videoId, ttl: "7d", maxUses: null, reuse: true }`
+and opens the platform's own share sheet on the returned `url` at once. Expiry, view limit and password
+are a SECOND path ("Link options"), one step away from the control and, where the platform allows, from
+inside the share sheet. Reason: the first native flow took five taps to send one link (Share, Create
+link, Share, the recipient, Done), and most links want the defaults.
+- **`reuse: true`** asks the server for the link the caller already has for this video instead of a new
+  one each time. The server's rule: the caller's newest live link for the video with the same `ttl`
+  choice, no view limit, no password, and more than half of its life left (a link that never expires
+  always qualifies). A request that carries `maxUses` or `password` always makes a new link. Sharing the
+  same film with a second friend therefore hands out the same address and does not pile up links.
+- **A link nobody received is taken back.** When the answer says `reused: false` (or has no `reused`
+  field: a server from before it, which makes a new link on every request) and the person closes the
+  share sheet without sending or copying, the client deletes the link. A `reused: true` link stays:
+  somebody may hold it.
+- `reuse` needs no capability check: a server that does not know it ignores it, and the rule above
+  still leaves nothing behind.
+
+**Preview picture (server-owned, 2026-12-26).** The picture a chat app shows for a link is chosen by the
+server from what kind of video it is: a movie's poster (tall), the show's poster for an episode (tall),
+the video's own still for a creator video (wide). It is served at `/s/<token>/image`, on the same terms
+as the page (nothing for a link that is locked or dead). A client never builds a preview of its own:
+it passes the `url` and the receiving app reads the page.
 
 ---
 

@@ -4,10 +4,17 @@
 	let open = $state(false);
 	let ttl = $state<'1h' | '24h' | '7d' | '30d' | 'never'>('7d');
 	let cap = $state<0 | 1 | 5>(0); // 0 = unlimited
+	// Optional: with one, the link alone is not enough. Kept as typed so its maker can read it back
+	// to someone; the server keeps only a hash, so it is shown here once and never again.
+	let password = $state('');
 	let link = $state<string | null>(null);
+	let linkPassword = $state<string | null>(null);
 	let creating = $state(false);
 	let copied = $state(false);
-	let err = $state(false);
+	let err = $state<string | null>(null);
+	// The server's rule (share.ts SHARE_PASSWORD_MIN): said here so the button can wait for it.
+	const PASSWORD_MIN = 4;
+	const passwordShort = $derived(password.length > 0 && password.length < PASSWORD_MIN);
 
 	const TTLS: { v: typeof ttl; label: string }[] = [
 		{ v: '1h', label: '1 hour' },
@@ -24,18 +31,20 @@
 
 	async function create() {
 		creating = true;
-		err = false;
+		err = null;
 		link = null;
 		try {
 			const r = await fetch('/api/share', {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify({ videoId, ttl, maxUses: cap === 0 ? null : cap })
+				body: JSON.stringify({ videoId, ttl, maxUses: cap === 0 ? null : cap, password: password || null })
 			});
-			if (!r.ok) throw new Error();
+			if (!r.ok) throw new Error((await r.json().catch(() => null))?.message ?? '');
 			link = (await r.json()).url;
-		} catch {
-			err = true;
+			linkPassword = password || null;
+			password = '';
+		} catch (e) {
+			err = (e as Error).message || "Couldn't create the link.";
 		}
 		creating = false;
 	}
@@ -83,6 +92,14 @@
 				>
 					{link}
 				</div>
+				{#if linkPassword}
+					<div class="mt-2 text-xs text-muted">
+						Password: <span class="font-mono text-base-content">{linkPassword}</span>
+					</div>
+					<div class="mt-1 text-[11px] text-faint">
+						Send it apart from the link. It is not shown again.
+					</div>
+				{/if}
 				<div class="mt-2.5 flex items-center gap-2">
 					<button
 						onclick={copyLink}
@@ -90,7 +107,10 @@
 						>{copied ? 'Copied' : 'Copy link'}</button
 					>
 					<button
-						onclick={() => (link = null)}
+						onclick={() => {
+							link = null;
+							linkPassword = null;
+						}}
 						class="font-mono text-[11px] text-muted hover:text-base-content">new link</button
 					>
 				</div>
@@ -119,12 +139,29 @@
 					{/each}
 				</div>
 
+				<label class="mt-3 block">
+					<span class="font-mono text-[11px] tracking-widest text-faint uppercase">Password</span>
+					<input
+						type="text"
+						bind:value={password}
+						placeholder="None: the link is enough"
+						autocomplete="off"
+						autocapitalize="off"
+						spellcheck="false"
+						maxlength="128"
+						class="mt-1.5 w-full rounded-md border border-line bg-base-300 px-2 py-1.5 font-mono text-xs outline-none focus:border-primary/60"
+					/>
+				</label>
+				{#if passwordShort}
+					<div class="mt-1.5 font-mono text-[11px] text-muted">At least {PASSWORD_MIN} characters.</div>
+				{/if}
+
 				{#if err}
-					<div class="mt-2 font-mono text-[11px] text-error">Couldn't create the link.</div>
+					<div class="mt-2 font-mono text-[11px] text-error">{err}</div>
 				{/if}
 				<button
 					onclick={create}
-					disabled={creating}
+					disabled={creating || passwordShort}
 					class="mt-3 w-full rounded-lg bg-primary px-3 py-2 text-sm font-semibold text-primary-content hover:opacity-90 disabled:opacity-50"
 					>{creating ? 'Creating…' : 'Create link'}</button
 				>

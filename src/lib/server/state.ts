@@ -56,8 +56,9 @@ CREATE TABLE IF NOT EXISTS device_codes (
 );
 
 -- Public per-video share links: unguessable token grants account-less access to ONE video,
--- with an owner-chosen expiry (expires_at, NULL = never) and optional view cap (max_uses,
--- NULL = unlimited; used_count is bumped once per new viewer).
+-- with an owner-chosen expiry (expires_at, NULL = never), optional view cap (max_uses,
+-- NULL = unlimited; used_count is bumped once per new viewer) and optional password
+-- (password_hash, NULL = the link alone opens it; scrypt, like an account's).
 CREATE TABLE IF NOT EXISTS shares (
     token      TEXT PRIMARY KEY,
     video_id   TEXT NOT NULL,             -- id in the (separate) index db; no cross-db FK
@@ -65,7 +66,8 @@ CREATE TABLE IF NOT EXISTS shares (
     created_at INTEGER NOT NULL,
     expires_at INTEGER,
     max_uses   INTEGER,
-    used_count INTEGER NOT NULL DEFAULT 0
+    used_count INTEGER NOT NULL DEFAULT 0,
+    password_hash TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_shares_user ON shares(created_by);
 
@@ -350,6 +352,14 @@ export function stateDb(): Database.Database {
 	// Runs AFTER the column migrations above so the copy includes every column.
 	// Per-link stream cap (sharer side) — added after fed_links first shipped, same day.
 	addColumnIfMissing(d, 'fed_links', 'max_streams', 'INTEGER');
+	// A share link's optional password (share.ts). NULL = the link alone opens it, as every link
+	// made before this did.
+	addColumnIfMissing(d, 'shares', 'password_hash', 'TEXT');
+	// The moment this data first met a server that gives a counted viewer of a link a value only it
+	// can make (share.ts `legacySince`): written once, here, so it is the upgrade's own time on data
+	// that was there before and the first start's on a new server. A link made before it may be held
+	// by a viewer whose cookie is the old fixed value; no link made after it accepts that value.
+	d.prepare(`INSERT OR IGNORE INTO app_meta (key, value) VALUES ('share_proof_since', ?)`).run(String(Date.now()));
 	relaxLibrariesPathNotNull(d);
 	fillAddedColumns(d);
 	// Which version last opened this data: what copyBeforeUpdate compares on the next start. Written

@@ -27,7 +27,7 @@ export const GET: RequestHandler = async ({ params, url, cookies, locals }) => {
 	if (v.peer_id != null) throw error(404);
 
 	const tok = url.searchParams.get('s');
-	const viaShare = !!tok && shareGrantsMedia(tok, params.id, cookies.get(`mv_share_${tok}`) === '1');
+	const viaShare = !!tok && shareGrantsMedia(tok, params.id, cookies);
 	const viaSignedUrl = verifyMedia('media', params.id, url);
 	if (!viaShare && !viaSignedUrl && !canSeeChannel(locals.user, v.channel_id)) throw error(404);
 

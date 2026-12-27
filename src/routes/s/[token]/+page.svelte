@@ -3,9 +3,18 @@
 	import { fmtDuration, fmtViews, fmtDate, relDate } from '$lib/format';
 	import { watchForStuck } from '$lib/stuckVideo';
 	import type Hls from 'hls.js'; // type-only; lazy-imported when a video actually needs HLS
-	import type { PageData } from './$types';
+	import { enhance } from '$app/forms';
+	import type { ActionData, PageData } from './$types';
 
-	let { data }: { data: PageData } = $props();
+	// `form` is what the password form's action answered (a locked link only): a wrong password with
+	// the tries left, or the minutes to wait after too many.
+	let { data, form }: { data: PageData; form: ActionData } = $props();
+	let unlocking = $state(false);
+	const SITE = 'https://mytview.com';
+	// The second line of a locked link's preview card: where the video is from, and what to do.
+	const lockedLine = $derived(
+		data.state === 'locked' ? [data.channel, 'Enter the password to watch.'].filter(Boolean).join(' · ') : ''
+	);
 
 	let videoEl = $state<HTMLVideoElement>();
 	let onHls = $state(false); // playing the live-HLS fallback stream
@@ -136,7 +145,7 @@
 </script>
 
 <svelte:head>
-	<title>{data.state === 'ok' ? `${data.video.title} · MytView` : 'MytView'}</title>
+	<title>{data.state === 'ok' ? `${data.video.title} · MytView` : data.state === 'locked' ? `${data.title} · MytView` : 'MytView'}</title>
 	<meta name="robots" content="noindex" />
 	{#if data.state === 'ok'}
 		<!-- Link-unfurl preview card (WhatsApp/iMessage/Slack/…): show the video thumbnail, not the
@@ -151,17 +160,38 @@
 		{#if data.ogImage}
 			<meta property="og:image" content={data.ogImage} />
 			<meta property="og:image:alt" content={data.video.title} />
-			<meta name="twitter:card" content="summary_large_image" />
+			<!-- A poster (movies, shows) is tall: the small card shows it whole, the wide one crops it. -->
+			<meta name="twitter:card" content={data.ogTall ? 'summary' : 'summary_large_image'} />
 			<meta name="twitter:image" content={data.ogImage} />
 		{/if}
 		<meta name="twitter:title" content={data.video.title} />
+	{:else if data.state === 'locked'}
+		<!-- A link with a password: the card shows what the link is (its title, where it is from and
+		     its picture) and says that a password is needed. Nothing else about the video is on this page. -->
+		<meta property="og:type" content="website" />
+		<meta property="og:site_name" content="MytView" />
+		<meta property="og:title" content={data.title} />
+		<meta property="og:description" content={lockedLine} />
+		{#if data.ogImage}
+			<meta property="og:image" content={data.ogImage} />
+			<meta property="og:image:alt" content={data.title} />
+			<meta name="twitter:image" content={data.ogImage} />
+		{/if}
+		<meta name="twitter:card" content={data.ogImage && !data.ogTall ? 'summary_large_image' : 'summary'} />
+		<meta name="twitter:title" content={data.title} />
+		<meta name="twitter:description" content={lockedLine} />
 	{/if}
 </svelte:head>
 
 <div class="min-h-screen bg-base-100 px-4 pb-6 pt-[calc(1.5rem_+_env(safe-area-inset-top))] text-base-content">
 	<div class="mx-auto max-w-5xl">
+		<!-- The one page somebody without an account sees, so the name leads to the site (owner,
+		     2026-12-27). `noreferrer`: the address of this page holds the link's token and the
+		     server's own address, and neither is sent along to another site. -->
 		<div class="mb-5">
-			<img src="/logo.png" alt="MytView" class="h-7 w-auto" />
+			<a href={SITE} target="_blank" rel="noopener noreferrer" class="inline-block" title="What is MytView?">
+				<img src="/logo.png" alt="MytView" class="h-7 w-auto" />
+			</a>
 		</div>
 
 		{#if data.state === 'ok'}
@@ -290,7 +320,82 @@
 				</aside>
 			</div>
 
-			<div class="mt-6 font-mono text-[11px] text-faint">Shared via MytView</div>
+		{:else if data.state === 'locked'}
+			<!-- What the link is, then the form: the picture, the title and where it is from are all
+			     this page has of the video until the password was entered. -->
+			<div class="mx-auto mt-8 max-w-sm">
+				{#if data.picture}
+					<img
+						src={data.picture}
+						alt=""
+						class={data.ogTall
+							? 'mx-auto block w-40 rounded-lg border border-line'
+							: 'block w-full rounded-lg border border-line'}
+					/>
+				{/if}
+				<h1 class="mt-4 text-center text-lg font-semibold">{data.title}</h1>
+				{#if data.channel}
+					<div class="mt-1 text-center text-sm text-muted">{data.channel}</div>
+				{/if}
+			</div>
+			<form
+				method="POST"
+				action="?/unlock"
+				use:enhance={({ formElement }) => {
+					unlocking = true;
+					return async ({ result, update }) => {
+						await update();
+						unlocking = false;
+						// A wrong try: the field is emptied and keeps the cursor, as a sign-in form does
+						// (left as typed, the next try would be added to the end of the wrong one).
+						if (result.type === 'failure') {
+							const field = formElement.querySelector<HTMLInputElement>('input[name="password"]');
+							if (field) {
+								field.value = '';
+								field.focus();
+							}
+						}
+					};
+				}}
+				class="mx-auto mt-5 max-w-sm rounded-xl border border-line bg-base-200 p-6"
+			>
+				<h2 class="text-base font-semibold">This video is protected</h2>
+				<p class="mt-1.5 text-sm text-muted">
+					Enter the password you were given with the link.
+				</p>
+				<label class="mt-4 block">
+					<span class="font-mono text-[11px] tracking-widest text-faint uppercase">Password</span>
+					<!-- svelte-ignore a11y_autofocus -->
+					<input
+						type="password"
+						name="password"
+						required
+						autofocus
+						autocomplete="off"
+						disabled={!!form?.waitMinutes}
+						class="mt-1.5 w-full rounded-lg border border-line bg-base-300 px-3 py-2 text-sm outline-none focus:border-primary/60 disabled:opacity-50"
+					/>
+				</label>
+				{#if form?.waitMinutes}
+					<p class="mt-2.5 text-sm text-error">
+						Too many wrong passwords. Try again in {form.waitMinutes}
+						{form.waitMinutes === 1 ? 'minute' : 'minutes'}.
+					</p>
+				{:else if form?.wrong}
+					<p class="mt-2.5 text-sm text-error">
+						That is not the password. {form.left}
+						{form.left === 1 ? 'try' : 'tries'} left.
+					</p>
+				{:else if form?.gone}
+					<p class="mt-2.5 text-sm text-error">This link has expired or is no longer available.</p>
+				{/if}
+				<button
+					type="submit"
+					disabled={unlocking || !!form?.waitMinutes}
+					class="mt-4 w-full rounded-lg bg-primary px-3 py-2 text-sm font-semibold text-primary-content hover:opacity-90 disabled:opacity-50"
+					>{unlocking ? 'Checking…' : 'Watch'}</button
+				>
+			</form>
 		{:else}
 			<div
 				class="mt-16 rounded-xl border border-dashed border-line p-10 text-center font-mono text-sm text-muted"
@@ -302,5 +407,13 @@
 				{/if}
 			</div>
 		{/if}
+
+		<!-- Under every state of the page, a dead link's included: who sent this, and where to get it. -->
+		<p class="mt-6 font-mono text-xs text-muted {data.state === 'ok' ? '' : 'text-center'}">
+			Shared via MytView, a clean, fast player for the video library on your own server.
+			<a href={SITE} target="_blank" rel="noopener noreferrer" class="whitespace-nowrap text-primary hover:underline"
+				>mytview.com ↗</a
+			>
+		</p>
 	</div>
 </div>

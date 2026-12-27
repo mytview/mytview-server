@@ -92,11 +92,12 @@ export const handle: Handle = async ({ event, resolve }) => {
 				// The thumbnail is grantable by token alone — it's already public on the /s/[token]
 				// page and link-unfurl bots (no cookie) need it for the OG preview image. The video
 				// STREAM additionally requires the per-viewer cookie for a capped share, so the cap
-				// can't be defeated by copying the raw /media URL.
+				// can't be defeated by copying the raw /media URL. A link with a password needs its
+				// unlock cookie for both (share.ts reads the two cookies it gave out).
 				shareOk =
 					m[1] === 'thumb'
-						? shareGrantsThumb(tok, id)
-						: shareGrantsMedia(tok, id, event.cookies.get(`mv_share_${tok}`) === '1');
+						? shareGrantsThumb(tok, id, event.cookies)
+						: shareGrantsMedia(tok, id, event.cookies);
 			}
 		}
 	}

@@ -16,6 +16,7 @@ export const load: PageServerLoad = ({ locals }) => {
 		token: s.token,
 		video_id: s.video_id,
 		video_title: s.video_title ?? '(video removed)',
+		hasPassword: s.password_hash != null,
 		expiresLabel:
 			s.expires_at == null
 				? 'never expires'

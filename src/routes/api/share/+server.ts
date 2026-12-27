@@ -1,5 +1,14 @@
 import { error, json } from '@sveltejs/kit';
-import { createShare, shareable, SHARE_TTLS, type ShareTtl } from '$lib/server/share';
+import {
+	createShare,
+	shareable,
+	sharePasswordFrom,
+	SHARE_PASSWORD_MIN,
+	SHARE_PASSWORD_MAX,
+	SHARE_TTLS,
+	type ShareTtl
+} from '$lib/server/share';
+import { hashPassword } from '$lib/server/auth';
 import { canSeeVideo } from '$lib/server/visibility';
 import { externalOrigin } from '$lib/server/origin';
 import type { RequestHandler } from './$types';
@@ -13,6 +22,7 @@ export const POST: RequestHandler = async (event) => {
 		videoId?: unknown;
 		ttl?: unknown;
 		maxUses?: unknown;
+		password?: unknown;
 	};
 	const videoId = typeof body.videoId === 'string' ? body.videoId : '';
 	// The sharer must be able to see the video (owner always can) — no sharing a private channel
@@ -25,8 +35,15 @@ export const POST: RequestHandler = async (event) => {
 	// only 1 / 5 / unlimited(null) are offered; anything else → unlimited
 	const maxUses = body.maxUses === 1 || body.maxUses === 5 ? body.maxUses : null;
 
-	const token = createShare(locals.user.id, videoId, ttl, maxUses);
+	// The one field this route is strict about: a password that was asked for and cannot be used is
+	// an error, never a link without one.
+	const password = sharePasswordFrom(body.password);
+	if (password === undefined) {
+		throw error(400, `The password needs ${SHARE_PASSWORD_MIN} to ${SHARE_PASSWORD_MAX} characters.`);
+	}
+
+	const token = createShare(locals.user.id, videoId, ttl, maxUses, password ? await hashPassword(password) : null);
 	// A share link is sent to OTHER people, so it must be the externally-reachable host (proxy-aware) —
 	// url.origin would emit the container's internal name behind a reverse proxy. See externalOrigin.
-	return json({ token, url: `${externalOrigin(event)}/s/${token}` });
+	return json({ token, url: `${externalOrigin(event)}/s/${token}`, hasPassword: password != null });
 };

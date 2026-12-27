@@ -52,6 +52,9 @@ export const GET: RequestHandler = ({ locals }) => {
 		serverBuild: BUILD_SHA, // short commit of the running build; null on a dev run
 		// `sharelinks` (added 2026-12-22) = the /api/v1/shares endpoints exist: a native client can create, list
 		// and revoke share links. (`shares`, older, only ever meant the server has the web feature.)
-		capabilities: ['libraries', 'series', 'movies', 'sessions', 'prefs', 'shares', 'federation', 'sharelinks', 'credits', ...(hlsEnabled() ? ['hls'] : [])]
+		// `sharepassword` (added 2026-12-26) = a link can be given a password and `reuse` is understood.
+		// A client offers the password ONLY when this is here: an older server would ignore the field
+		// and hand back a link its maker believes is locked.
+		capabilities: ['libraries', 'series', 'movies', 'sessions', 'prefs', 'shares', 'federation', 'sharelinks', 'sharepassword', 'credits', ...(hlsEnabled() ? ['hls'] : [])]
 	});
 };

@@ -8,7 +8,7 @@ import { bucketWidth, resizedImage } from '$lib/server/imagecache';
 import { fedVideoArt } from '$lib/server/fedart';
 import type { RequestHandler } from './$types';
 
-export const GET: RequestHandler = async ({ params, request, url, locals }) => {
+export const GET: RequestHandler = async ({ params, request, url, locals, cookies }) => {
 	const r = db()
 		.prepare('SELECT thumb_path, channel_id, peer_id FROM videos WHERE id = ?')
 		.get(params.id) as { thumb_path: string | null; channel_id: string; peer_id: string | null } | undefined;
@@ -16,7 +16,7 @@ export const GET: RequestHandler = async ({ params, request, url, locals }) => {
 	// A valid per-video share token OR a valid signed URL (native grids / OG bots) bypasses channel
 	// visibility; otherwise this is account access and must respect the channel's public/private setting.
 	const tok = url.searchParams.get('s');
-	const viaShare = !!tok && shareGrantsThumb(tok, params.id);
+	const viaShare = !!tok && shareGrantsThumb(tok, params.id, cookies);
 	const viaSignedUrl = verifyMedia('thumb', params.id, url);
 	if (!viaShare && !viaSignedUrl && !canSeeChannel(locals.user, r.channel_id)) {
 		throw error(404);

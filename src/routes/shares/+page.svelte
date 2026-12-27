@@ -52,7 +52,7 @@
 						class="line-clamp-1 text-sm font-medium hover:text-primary">{s.video_title}</a
 					>
 					<div class="mt-1 font-mono text-[11px] text-muted">
-						{s.usesLabel} · {s.expiresLabel}
+						{s.usesLabel} · {s.expiresLabel}{s.hasPassword ? ' · password' : ''}
 					</div>
 				</div>
 				<button

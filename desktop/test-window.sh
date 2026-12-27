@@ -183,6 +183,7 @@ VIDEO='(() => { const v = document.querySelector("video"); if (!v) return JSON.s
   const src = (v.currentSrc || "").replace(location.origin, "");
   return JSON.stringify({ how: /m3u8/.test(src) ? "stream" : src.startsWith("/media/") ? "file" : src.startsWith("blob:") ? "stream" : src,
     t: v.currentTime, paused: v.paused, ready: v.readyState, w: v.videoWidth, muted: v.muted, error: v.error ? v.error.code : 0,
+    visible: document.visibilityState,
     cues: [...v.textTracks].map(t => ({ lang: t.language, mode: t.mode, now: t.activeCues ? [...t.activeCues].map(c => c.text) : [] })) }); })()'
 CAPTIONS_ON='(() => { for (const t of document.querySelector("video").textTracks) t.mode = "showing"; return "on"; })()'
 
@@ -229,7 +230,15 @@ if [ "$AV1" = 1 ]; then
   echo "== 5. a codec this Mac may not decode (AV1)"
   go /video/av1
   av1=$(until_js 40 "$VIDEO" 'v.get("t", 0) > 2')
-  check "it plays: as the file where the Mac decodes AV1, as a stream where it does not" "$av1" 'v["t"] > 2 and not v["paused"]'
+  # Where the Mac has no AV1 decoder the player gives the file up only while the page is VISIBLE
+  # (server/src/lib/stuckVideo.ts: a hidden page may put decoding off, and that is not a failure).
+  # A window that another one covers completely is hidden, so this part can only be judged with
+  # some of the window in view (2026-12-27: it failed twice while an editor filled the screen).
+  if has "$av1" 'v.get("t", 0) <= 2 and v.get("visible") != "visible"'; then
+    echo "  skip  it plays: the window was completely covered while this ran, and a covered page is not judged   ($av1)"
+  else
+    check "it plays: as the file where the Mac decodes AV1, as a stream where it does not" "$av1" 'v["t"] > 2 and not v["paused"]'
+  fi
   echo "        here: $(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("how"))' "$av1")"
 else
   echo "== 5. AV1: skipped, no ffmpeg on this Mac can make the clip"

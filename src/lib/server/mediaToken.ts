@@ -48,6 +48,13 @@ function secret(): Buffer {
 	return (_secret = Buffer.from(hex as string, 'hex'));
 }
 
+/** A value only this server can produce for `purpose` and `value`: the proof a share link's viewer
+ *  keeps in a cookie (share.ts). The purpose is part of it, so one proof never stands for another, and
+ *  none of them is a media signature (those are made by `mac`, whose body has another shape). */
+export function serverProof(purpose: string, value: string): string {
+	return createHmac('sha256', secret()).update(`proof:${purpose}:${value}`).digest('base64url');
+}
+
 function mac(kind: MediaKind, id: string, exp: number, tag = ''): string {
 	// `tag` (federation link attribution — fedmeter.ts) is FOLDED INTO the MAC when present, so it
 	// can be neither forged onto an untagged URL nor stripped from a tagged one. Absent tag keeps

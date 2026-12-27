@@ -22,7 +22,7 @@ const handler: RequestHandler = async ({ params, request, url, cookies, locals, 
 	// (A legacy `?compat=1` — the removed whole-file transcode tier — is ignored: old URLs that
 	// carry it just get the original file; the signature was always per-id, not per-variant.)
 	const tok = url.searchParams.get('s');
-	const viaShare = !!tok && shareGrantsMedia(tok, params.id, cookies.get(`mv_share_${tok}`) === '1');
+	const viaShare = !!tok && shareGrantsMedia(tok, params.id, cookies);
 	const viaSignedUrl = verifyMedia('media', params.id, url);
 	if (!viaShare && !viaSignedUrl && !canSeeChannel(locals.user, r.channel_id)) throw error(404);
 

@@ -2,12 +2,17 @@ import { error, json } from '@sveltejs/kit';
 import {
 	createShare,
 	listSharesByUser,
+	reusableShare,
 	shareable,
+	sharePasswordFrom,
 	shareState,
+	SHARE_PASSWORD_MIN,
+	SHARE_PASSWORD_MAX,
 	SHARE_TTLS,
 	type ShareTtl,
 	type ShareRow
 } from '$lib/server/share';
+import { hashPassword } from '$lib/server/auth';
 import { canSeeVideo } from '$lib/server/visibility';
 import { externalOrigin } from '$lib/server/origin';
 import { signedPath } from '$lib/server/mediaToken';
@@ -36,6 +41,9 @@ function shape(
 		createdAt: s.created_at,
 		expiresAt: s.expires_at, // epoch ms; null = never
 		maxUses: s.max_uses, // null = unlimited
+		// Whether the link asks for a password. The password itself is kept as a hash and is never
+		// sent back: whoever made the link is the one who knows it.
+		hasPassword: s.password_hash != null,
 		usedCount: s.used_count,
 		state: shareState(s)
 	};
@@ -55,6 +63,8 @@ export const POST: RequestHandler = async (event) => {
 		videoId?: unknown;
 		ttl?: unknown;
 		maxUses?: unknown;
+		password?: unknown;
+		reuse?: unknown;
 	} | null;
 	if (!body || typeof body !== 'object') throw error(400, 'invalid body');
 	const videoId = typeof body.videoId === 'string' ? body.videoId : '';
@@ -76,8 +86,23 @@ export const POST: RequestHandler = async (event) => {
 		if (body.maxUses !== 1 && body.maxUses !== 5) throw error(400, 'maxUses must be 1, 5 or null');
 		maxUses = body.maxUses;
 	}
-	const token = createShare(locals.user.id, videoId, ttl, maxUses);
-	const row = listSharesByUser(locals.user.id).find((s) => s.token === token);
+	const password = sharePasswordFrom(body.password);
+	if (password === undefined) {
+		throw error(400, `password must be ${SHARE_PASSWORD_MIN} to ${SHARE_PASSWORD_MAX} characters`);
+	}
+	if (body.reuse !== undefined && typeof body.reuse !== 'boolean') throw error(400, 'reuse must be true or false');
+	const mine = (token: string) => listSharesByUser(locals.user!.id).find((s) => s.token === token);
+
+	// "Sharing again" (share.ts reusableShare): the same person sharing the same video the same way
+	// is handed the link they already have, while it has most of its life left. `reused` tells the
+	// client the link was there before, so a share that is cancelled does not take it away.
+	if (body.reuse === true && maxUses == null && password == null) {
+		const had = reusableShare(locals.user.id, videoId, ttl);
+		const row = had && mine(had.token);
+		if (row) return json({ ...shape(externalOrigin(event), row, locals.user), reused: true });
+	}
+	const token = createShare(locals.user.id, videoId, ttl, maxUses, password ? await hashPassword(password) : null);
+	const row = mine(token);
 	if (!row) throw error(500, 'share was not stored');
-	return json(shape(externalOrigin(event), row, locals.user), { status: 201 });
+	return json({ ...shape(externalOrigin(event), row, locals.user), reused: false }, { status: 201 });
 };
