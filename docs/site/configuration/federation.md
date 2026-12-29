@@ -29,7 +29,7 @@ never leaves the consumer.
 2. **New invite** produces a paste-string valid 24 hours, single use. Treat it like a password reset
    link. Pending invites can be revoked.
 3. Once paired, choose what the peer gets on the **Sharing** page: each federated server is one more
-   column, tickable per channel or *whole* for a library, which covers future content too. Sharing to
+   column, tickable per channel, or on a library's own row for the whole library, which covers future content too. Sharing to
    a peer is independent of a channel's private flag for your own users.
 4. Each peer row shows what is shared, when it was last seen, live streams now and plays over the last
    day and month, and a **stream cap** (blank or 0 = unlimited). Over the cap, new streams are refused

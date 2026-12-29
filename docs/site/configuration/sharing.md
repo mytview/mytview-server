@@ -16,17 +16,43 @@ channel is missing from feeds, search, tags, related lists and counts for anyone
 direct link to it, its videos, its artwork or its files answers 404. Share links are the one
 deliberate exception: a share grants its single video to whoever holds the link.
 
-The page is a grid, rows grouped by library (collapsed by default), one column per person and one per
-federated server. Ticking **Priv** makes the row private; the person columns are only active on private
-rows. Making a channel public again clears its grants.
+The page is a grid: one row per library, one column per person and one per federated server. Changes
+save as you tick.
 
-Bulk controls sit on each column: *all*/*none* on the Priv column set everything private (keeping
-grants) or public (which deletes every grant); *all*/*none* under a person grant or revoke every
-currently private channel for them, as a one-off snapshot, not a rule for the future. Filters narrow
-by name, private/public, or a single person. Changes save as you tick.
+### A whole library
 
-The per-library **private by default** setting applies once, the first time a channel is ever seen,
-and never overrides a choice you made afterwards, even across index rebuilds.
+The boxes on a library's own row are for all of it:
+
+- **Priv** makes the library private: every channel or show in it, and whatever arrives in it later.
+  It is the same setting as the library's **private by default** switch on the Libraries page, so the
+  two always agree.
+- A **person** ticked there sees everything private in that library, now and later. A show that
+  arrives next month is theirs without another visit to this page.
+- A **federated server** ticked there receives the whole library, now and later.
+
+A dash in a box means "some of it": some channels are private and others are not, or a person has a
+few channels ticked one by one and not the whole library. Ticking a dash makes it the whole.
+
+Unticking a person takes away the whole-library share and nothing else: channels you had ticked for
+them one by one stay ticked. Unticking **Priv** makes everything in the library public, asks first,
+and clears the ticks in that library, so a library made private again later starts with nobody.
+
+A movies library is one collection, so it is one row with nothing to open.
+
+### One channel at a time
+
+Open a library to see its channels or shows. Ticking **Priv** makes that row private; the person
+columns are only active on private rows. Making a channel public again clears its ticks. A person who
+has the whole library shows as ticked and locked on every row of it.
+
+### Everything at once
+
+*all* and *none* under **Priv** make every library private (keeping the ticks) or public (asks first,
+and clears every tick). *all* under a person shares every library with them, now and later; *none*
+removes them from everything. Filters narrow the rows by name, private or public, or a single person.
+
+The **private by default** setting of a library is applied to a channel once, the first time it is
+ever seen, and never overrides a choice you made afterwards, even across index rebuilds.
 
 ## Hide from my feed: a personal filter
 

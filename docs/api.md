@@ -407,9 +407,18 @@ its own.
 - **A movie's `certification`** also joins its facts line next to year and runtime ("2018 · 1:41:57 · R").
 - **Where on the page** is each client's own. The video page shows cast and facts under the
   description. A show's page keeps the episodes close to the top: web lists the facts under the cast;
-  iOS shows three lines of plot and the cast, and opens the full plot and the facts with "More".
-  A TV has width to spare: Tizen (0.1.46) puts a video's facts beside the picture, and on a show's
-  page three lines of plot with the facts beside them, then the cast row, then the episodes.
+  iOS and the Android phone app show three lines of plot and the cast, and open the full plot and the
+  facts with "More".
+  A TV has width to spare: Tizen (0.1.46), Apple TV and Google TV put a video's facts beside the
+  picture, under the buttons, and the cast row under the description, one Down from Play. On a
+  show's page Tizen and Apple TV show three lines of plot with the facts beside them, then the cast
+  row, then the episodes. Google TV's show page is a fixed header over a grid that scrolls by
+  itself, so there the header has a "Cast" button, shown only for a show whose metadata names
+  somebody, and it opens a screen with the plot, the facts and the cast row; Back returns to the
+  button.
+- **A row of people keeps its place on a TV.** Leaving the cast row and coming back to it lands on
+  the person it was left on, and Back from a person's page lands on the person that page was opened
+  from.
 - **How a long cast is shown follows the input device** (owner 2026-12-23). With touch or a remote the
   row scrolls sideways. On the web, where a sideways row means dragging a scrollbar, the cast is ONE
   row of as many people as fit, then a "Show all N" control that opens the rest as further rows.
@@ -440,8 +449,14 @@ draws from `credits` (cast, directors, writers) can open it.
   comes only from those. `404` when nothing is found, which is also the answer for a name that exists
   only on titles this user may not see.
 
+**Which names open it** is as far as each client has got: the web and the Android phone app link the
+cast, the directors and the writers; iOS and the three TV clients link the cast (on a TV the facts
+are plain text, since a remote should not have to step through every name).
+
 **PRESENTATION:** a header with the photo (or initials) and the name, then "Movies" and "Shows" as the
-client's own poster grids. Under each title one line built from `credit`: the part, then "Director",
+client's own poster grids. (Google TV shows one grid at a time, with "Movies" and "Shows" as two
+chips above it, when a person has both: its grids scroll by themselves and cannot be stacked in one
+page. The order inside each is the server's, as everywhere.) Under each title one line built from `credit`: the part, then "Director",
 then "Writer", joined with " · " ("Liz Lemon · Writer", "Director"); no line when the person is in
 the cast with no part named.
 
@@ -498,8 +513,11 @@ and every picker all read this same order.
 and every other letter exactly as the owner typed it (the web's `text-transform: capitalize`): a lower-case
 "kids shows" reads "Kids Shows", and "YouTube" stays "YouTube". Never lower-case the rest of a word. Swift's
 `String.capitalized` does, and the Apple apps showed "Youtube" until the Kit's `libraryTitle()` replaced it
-(iOS + tvOS). Tizen follows it since 0.1.45 (`format.js` `libraryTitle`). Android raises only the first
-character of the whole name ("Kids shows"): a small alignment still to do.
+(iOS + tvOS). Tizen follows it since 0.1.45 (`format.js` `libraryTitle`). Android follows it in source
+since 2026-12-28 (`Format.kt` `libraryTitle`, the phone app and Google TV; it raised only the first
+character of the whole name before, "Kids shows") and ships it with the build after 1.1.
+**Counts are singular at one:** "1 video", "1 episode", "1 movie" on a tile and in a page header, never
+"1 videos" (Kit and Android `itemCount`, Tizen, the web's cards).
 **Last-open library (presentation rule, 2026-12-23):** a client whose library picker is a MENU (one tap
 to open it, one to choose) reopens the library the viewer last had open **on that device**, across
 launches, so going to the library never asks for the choice twice. Device-local state, deliberately not a
@@ -508,7 +526,9 @@ server and the account (library ids are small integers that another server reuse
 and fall back to the first library in response order when the remembered id is gone. Write it when the
 viewer PICKS a library, never on a fallback. Clients that show every library at once (the web's tabs, the
 TV top bars, a tablet's promoted tabs, a chip row) have nothing to remember. iOS: `Session.lastLibrary`
-in the Kit, read by the phone's Library tab and by a tablet folding its tabs back into one.
+in the Kit, read by the phone's Library tab and by a tablet folding its tabs back into one. Android:
+`LastLibraryStore` in `:core`, read by the phone app's Library tab, whose title is the library menu since
+2026-12-28 (it was a chip row before); in source, it ships with the build after 1.1.
 
 **The navigation's shape should not switch on the library COUNT (decided by the owner for the iPad,
 2026-12-23; guidance for the other clients):** where the platform offers a control that scales, every
@@ -517,7 +537,9 @@ folds them all into one Library tab" makes two accounts on the same server meet 
 a parent who picks up a child's tablet a third). iOS 18 and later follows it on tablets: one tab per
 library in the system's sidebar-adaptable tab bar, whose sidebar lists what the top bar cannot fit. The TV
 top bars, Android's bottom bar (cap 5, then one Library tab with a selector) and iOS 17 tablets still
-have a cap: nobody has decided those again.
+have a cap. The TV bars keep theirs by a decision of 2026-12-28 (looked at again when a server with six
+libraries folded its bar): they stay as they are for now, and a side menu is the direction to design
+for the TV apps later. The other two have not been decided again.
 
 ### `GET /api/v1/related/[id]`
 `{ items: [VideoSummary] }`: up to 12 neighbours ranked by shared tags, unwatched, visibility-filtered.
@@ -566,9 +588,9 @@ watched" can never land the other way round.
 **Client rule: the end is final.** When an item plays to its end the client sends ONE explicit
 `{watched:true}` and from then on writes NO bare `{position}` for that item, not on pause, teardown or
 exit, unless the viewer goes back (more than 3 s before the end) and plays again. A position is only
-worth reporting while there is something left to resume. Apple follows this since 2026-12-22 and
-Tizen since 0.1.45 (2026-12-23); Android still reports a position on exit and relies on the server
-rule above (backport tracked in the matrix).
+worth reporting while there is something left to resume. Apple follows this since 2026-12-22,
+Tizen since 0.1.45 (2026-12-23) and Android (phone, tablet and Google TV, one shared reporter) since
+2026-12-27.
 
 ## Write endpoints
 
@@ -696,6 +718,15 @@ link, Share, the recipient, Done), and most links want the defaults.
   somebody may hold it.
 - `reuse` needs no capability check: a server that does not know it ignores it, and the rule above
   still leaves nothing behind.
+- **Where the platform cannot tell, the link stays.** The rule needs to know how the share sheet
+  ended. iOS always says. Android reports a chosen app on every version, but its sheet's own Copy only
+  from Android 15, so before that a copy and a cancel look the same. The two mistakes are not equal: a
+  link left behind is one line in the list that expires by itself, a link deleted after somebody
+  received it is a dead link in their chat. A client therefore deletes only when it is told that
+  nothing was done with the link, and keeps it in every other case. The Android app deletes on
+  Android 15 and later, when the sheet reported nothing and nothing was copied while it was open.
+- **"Link options" on Android** is in the overflow menu beside the share button (the platform's place
+  for a control's further choices) and, from Android 14, among the system share sheet's own actions.
 
 **Preview picture (server-owned, 2026-12-26).** The picture a chat app shows for a link is chosen by the
 server from what kind of video it is: a movie's poster (tall), the show's poster for an episode (tall),
@@ -1157,3 +1188,19 @@ backoff and a retry cap. `playback.hlsCopy` (server
   position when the server is reachable (otherwise says the download is incomplete), records the copy as
   incomplete and fetches it again at the next reconcile. One guard against a loop: a copy that REPLACED
   one which ran out at the same place (within 5 s) is taken as the file's real end.
+  **How a client learns where a copy ends is its own business, because the players differ (measured).**
+  AVPlayer reports an ordinary "played to end" at the point where the media stops, so the Apple apps
+  compare that point with the copy's stated length. ExoPlayer does not: given a local playlist that
+  states more than its files hold, it keeps counting to the stated length over a frozen picture and
+  only then ends (Android 11 emulator, 2026-12-28: a copy stating 131 s over 92 s of media ran its clock
+  to 131 s; the app as it was then wrote three positions past the last frame, sent `watched` and went
+  on to the next episode). The Android app therefore reads the end from the copy's own files before it
+  plays them (the times in the first and last segment against the playlist's total, `CopyCheck.kt`),
+  records a short copy as incomplete when it is OPENED, and acts when playback reaches that point.
+  Reaching it by seeking counts the same. A copy whose files cannot be read this way (an encode's
+  MPEG-TS segments, a damaged file) is never called short.
+  **Client status:** Apple, built in the Kit and compiled, not yet run on a device (the HLS download
+  path does not run in the simulator). Android phone and tablet, built 2026-12-28 and run on an
+  Android 11 emulator: an old copy fetched again after the app update, the stream taking over online,
+  the message offline, the replacement on reconnecting, the same place twice taken as the end. Not yet
+  on a real phone.

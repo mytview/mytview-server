@@ -7,6 +7,12 @@
  * direct access to a video/channel (so a private channel 404s even by guessed URL). The owner
  * (the first account) always sees everything.
  *
+ * A grant is one of two things, and access to a private channel is either: the channel ticked for
+ * that account (`channel_grants`), or the channel's WHOLE LIBRARY ticked for it (`library_grants`:
+ * everything private in the library, what is there now and what arrives later). The two decisions
+ * below, `canSeeChannel` and `visibilityClause`, are the ONLY places that read grants; anything new
+ * that grants access goes into both, and into `tests/library-sharing.test.ts`.
+ *
  * Prefs live in `state.db` (durable, keyed by the index-db channel_id — survives rescans), and
  * that db is ATTACHed as `state` on the index connection, so the predicate joins in one query.
  */
@@ -67,8 +73,8 @@ export function applyNewChannelDefault(channelId: string, newPrivate: boolean, n
 		.run(channelId, now);
 }
 
-/** Bulk: make EVERY indexed channel private (the "lock down the whole library" action). Reads the
- *  channel list from the index db and upserts private=1 for each; existing grants are kept. */
+/** Bulk: make EVERYTHING private (the "lock down the whole server" action): every indexed channel,
+ *  and every library's default for what arrives later. Existing grants are kept. */
 export function setAllChannelsPrivate(now = Date.now()): void {
 	const ids = (db().prepare('SELECT id FROM channels').all() as { id: string }[]).map((r) => r.id);
 	const s = stateDb();
@@ -78,35 +84,123 @@ export function setAllChannelsPrivate(now = Date.now()): void {
 			 ON CONFLICT(channel_id) DO UPDATE SET private = 1, updated_at = excluded.updated_at`
 		);
 		for (const id of list) up.run(id, now);
+		s.prepare('UPDATE libraries SET new_private = 1').run();
 	})(ids);
 }
 
-/** Bulk: make EVERY channel public (the "open up the whole library" action) — drop all visibility
- *  rows and all grants, so nothing is private. */
+/** Bulk: make EVERYTHING public (the "open up the whole server" action): drop all visibility rows
+ *  and all grants, per channel and per library, and what arrives later is public too. */
 export function setAllChannelsPublic(): void {
 	const s = stateDb();
 	s.transaction(() => {
 		s.prepare('DELETE FROM channel_grants').run();
+		s.prepare('DELETE FROM library_grants').run();
 		s.prepare('DELETE FROM channel_visibility').run();
+		s.prepare('UPDATE libraries SET new_private = 0').run();
 	})();
 }
 
-/** Bulk grant: give ONE user access to every CURRENTLY-private channel (the owner "share everything"
- *  action). A snapshot of the current private set — a channel made private later isn't auto-granted,
- *  so re-run it to re-share. INSERT OR IGNORE, so it's idempotent and never disturbs other users' grants. */
-export function grantUserAllPrivateChannels(userId: number): void {
-	stateDb()
-		.prepare(
-			`INSERT OR IGNORE INTO channel_grants (channel_id, user_id)
-			 SELECT channel_id, ? FROM channel_visibility WHERE private = 1`
-		)
-		.run(Math.trunc(userId));
+/** Make ONE library private or public: every channel in it now (mirrored ones included), and the
+ *  library's default for what arrives later (`libraries.new_private`, the same setting
+ *  /admin/libraries shows), so the two can never disagree after this.
+ *
+ *  Private keeps every grant there is. Public follows the rule of a single channel made public:
+ *  the grants are moot, so they go, the per-channel ones of this library's channels AND the
+ *  whole-library ones, and a library made private again later starts with nobody ticked. */
+export function setLibraryPrivate(libraryId: number, priv: boolean, now = Date.now()): void {
+	const lib = Math.trunc(libraryId);
+	const ids = (
+		db().prepare('SELECT id FROM channels WHERE library_id = ?').all(lib) as { id: string }[]
+	).map((r) => r.id);
+	const s = stateDb();
+	s.transaction((list: string[]) => {
+		s.prepare('UPDATE libraries SET new_private = ? WHERE id = ?').run(priv ? 1 : 0, lib);
+		if (priv) {
+			const up = s.prepare(
+				`INSERT INTO channel_visibility (channel_id, private, updated_at) VALUES (?, 1, ?)
+				 ON CONFLICT(channel_id) DO UPDATE SET private = 1, updated_at = excluded.updated_at`
+			);
+			for (const id of list) up.run(id, now);
+		} else {
+			const vis = s.prepare('DELETE FROM channel_visibility WHERE channel_id = ?');
+			const grants = s.prepare('DELETE FROM channel_grants WHERE channel_id = ?');
+			for (const id of list) {
+				vis.run(id);
+				grants.run(id);
+			}
+			s.prepare('DELETE FROM library_grants WHERE library_id = ?').run(lib);
+		}
+	})(ids);
 }
 
-/** Bulk revoke: remove ONE user from every private channel's grant list (the "unshare everything"
- *  action). Only touches that user's grants; other users keep theirs. */
-export function revokeUserAllChannels(userId: number): void {
-	stateDb().prepare('DELETE FROM channel_grants WHERE user_id = ?').run(Math.trunc(userId));
+/** WHOLE-LIBRARY grant for one user: everything private in the library, what is in it now and what
+ *  arrives later. Turning it off removes only this standing grant: channels ticked one by one for
+ *  the user stay ticked (so on and off again is where you started). `alsoChannels` is for a library
+ *  that IS one channel (a movies library): there the library's tick and the channel's tick mean the
+ *  same thing and the page shows one box, so off has to mean off for both. */
+export function setLibraryGrant(
+	libraryId: number,
+	userId: number,
+	on: boolean,
+	alsoChannels = false
+): void {
+	const lib = Math.trunc(libraryId);
+	const uid = Math.trunc(userId);
+	const s = stateDb();
+	if (on) {
+		s.prepare('INSERT OR IGNORE INTO library_grants (library_id, user_id) VALUES (?, ?)').run(lib, uid);
+		return;
+	}
+	const ids = alsoChannels
+		? (db().prepare('SELECT id FROM channels WHERE library_id = ?').all(lib) as { id: string }[])
+		: [];
+	s.transaction(() => {
+		s.prepare('DELETE FROM library_grants WHERE library_id = ? AND user_id = ?').run(lib, uid);
+		const del = s.prepare('DELETE FROM channel_grants WHERE channel_id = ? AND user_id = ?');
+		for (const c of ids) del.run(c.id, uid);
+	})();
+}
+
+/** Which accounts have each library whole (library id → user ids), for the sharing page. */
+export function libraryGrantsByLibrary(): Map<number, number[]> {
+	const out = new Map<number, number[]>();
+	const rows = stateDb().prepare('SELECT library_id, user_id FROM library_grants').all() as {
+		library_id: number;
+		user_id: number;
+	}[];
+	for (const r of rows) {
+		if (!out.has(r.library_id)) out.set(r.library_id, []);
+		out.get(r.library_id)!.push(r.user_id);
+	}
+	return out;
+}
+
+/** Bulk grant: share EVERYTHING with one user (the column's "all"): every library whole, so what
+ *  arrives later is shared too, plus every private channel that sits in no library, one by one.
+ *  INSERT OR IGNORE, so it is idempotent and never disturbs other users' grants. */
+export function grantUserEverything(userId: number): void {
+	const uid = Math.trunc(userId);
+	const loose = (
+		db().prepare('SELECT id FROM channels WHERE library_id IS NULL').all() as { id: string }[]
+	).map((r) => r.id);
+	const s = stateDb();
+	s.transaction(() => {
+		s.prepare('INSERT OR IGNORE INTO library_grants (library_id, user_id) SELECT id, ? FROM libraries').run(uid);
+		const priv = s.prepare('SELECT 1 FROM channel_visibility WHERE channel_id = ? AND private = 1');
+		const ins = s.prepare('INSERT OR IGNORE INTO channel_grants (channel_id, user_id) VALUES (?, ?)');
+		for (const id of loose) if (priv.get(id)) ins.run(id, uid);
+	})();
+}
+
+/** Bulk revoke: remove ONE user from everything (the column's "none"): every channel ticked for
+ *  them and every library they had whole. Other users keep theirs. */
+export function revokeUserEverything(userId: number): void {
+	const uid = Math.trunc(userId);
+	const s = stateDb();
+	s.transaction(() => {
+		s.prepare('DELETE FROM channel_grants WHERE user_id = ?').run(uid);
+		s.prepare('DELETE FROM library_grants WHERE user_id = ?').run(uid);
+	})();
 }
 
 /** Owner replaces the grant set for a private channel (which non-owner accounts may see it). */
@@ -153,23 +247,33 @@ export function canSeeVideo(user: UserLike, videoId: string): boolean {
 	return !!row && canSeeChannel(user, row.channel_id);
 }
 
-/** Direct-access guard: owner → always; public → yes; private → only if the user is granted. */
+/** Direct-access guard: owner → always; public → yes; private → only if the user is granted, the
+ *  channel itself or its whole library. */
 export function canSeeChannel(user: UserLike, channelId: string): boolean {
 	if (!user) return false;
 	// Unknown channel → false, so a private and a non-existent channel both 404 — the same
 	// no-enumeration rule canSeeVideo applies. Without this, the channel WRITE endpoints answered
 	// 200 for made-up ids but 404 for real-private ones (an existence oracle over guessable
 	// directory-name ids), and /channels/[id]/hidden accepted junk rows for ids that don't exist.
-	if (!db().prepare('SELECT 1 FROM channels WHERE id = ?').get(channelId)) return false;
+	const ch = db().prepare('SELECT library_id FROM channels WHERE id = ?').get(channelId) as
+		| { library_id: number | null }
+		| undefined;
+	if (!ch) return false;
 	if (isOwner(user)) return true;
 	const s = stateDb();
 	const row = s.prepare('SELECT private FROM channel_visibility WHERE channel_id = ?').get(channelId) as
 		| { private: number }
 		| undefined;
 	if (!row?.private) return true; // public (or unset)
-	return !!s
-		.prepare('SELECT 1 FROM channel_grants WHERE channel_id = ? AND user_id = ?')
-		.get(channelId, user.id);
+	if (s.prepare('SELECT 1 FROM channel_grants WHERE channel_id = ? AND user_id = ?').get(channelId, user.id))
+		return true;
+	// The channel's whole library, ticked for this account (visibilityClause says the same in SQL).
+	return (
+		ch.library_id != null &&
+		!!s
+			.prepare('SELECT 1 FROM library_grants WHERE library_id = ? AND user_id = ?')
+			.get(ch.library_id, user.id)
+	);
 }
 
 // --- Per-user feed hiding (personal "unsubscribe from my feed" — NOT access control) ----------
@@ -217,9 +321,16 @@ export function visibilityClause(user: UserLike, channelCol: string): string {
 	if (!user) return '0 = 1'; // unauthenticated → nothing (routes already require auth)
 	if (isOwner(user)) return '1 = 1';
 	const uid = Math.trunc(user.id);
+	// Private, and neither ticked for this account nor inside a library it has whole. `channels`
+	// here is the index db's own table (this always runs on the index connection), under an alias
+	// of its own so it can sit inside a query that already reads `channels`.
 	return `${channelCol} NOT IN (
 		SELECT cv.channel_id FROM state.channel_visibility cv
 		WHERE cv.private = 1
 		  AND cv.channel_id NOT IN (SELECT channel_id FROM state.channel_grants WHERE user_id = ${uid})
+		  AND cv.channel_id NOT IN (
+		    SELECT lgc.id FROM channels lgc
+		    WHERE lgc.library_id IN (SELECT library_id FROM state.library_grants WHERE user_id = ${uid})
+		  )
 	)`;
 }

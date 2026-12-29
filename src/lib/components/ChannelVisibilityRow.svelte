@@ -6,9 +6,12 @@
 		channel,
 		users,
 		links = [],
+		libraryUserIds = [],
 		hidden = false,
+		banded = false,
 		focusUserId = null,
-		onPrivateChange
+		onPrivateChange,
+		onGrantsChange
 	}: {
 		channel: {
 			id: string;
@@ -21,15 +24,31 @@
 		/** Federated servers as additional share principals (allow-list, independent of `private`).
 		 *  A whole-library grant renders the box checked+locked — the library header controls it. */
 		links?: { id: number; name: string; grantedChannelIds: string[]; grantedLibraryIds: number[] }[];
+		/** Users who have this channel's WHOLE LIBRARY (the tick on the library's own row): their box
+		 *  here is on and locked, like a server's, and the library row is where it changes. */
+		libraryUserIds?: number[];
 		hidden?: boolean;
+		/** Every second shown row of a library carries a band (the page counts; see there). */
+		banded?: boolean;
 		focusUserId?: number | null;
 		onPrivateChange?: (isPrivate: boolean) => void;
+		/** The row's ticks changed (users, then federated servers), so the library's own row can show
+		 *  "some of it" without a reload. */
+		onGrantsChange?: (userIds: number[], linkIds: number[]) => void;
 	} = $props();
 
 	// Seed from props, then own it locally (untrack silences the "captures initial value" note — the row
 	// owns its state; the page bumps a key to remount + re-seed after a bulk action).
 	let priv = $state(untrack(() => channel.private));
 	let grantedIds = $state<number[]>(untrack(() => [...channel.grantedUserIds]));
+	// Ticks of users whose box is LOCKED here because the whole library is theirs. Their box is not
+	// one of the group's, and a checkbox group is rebuilt from its own boxes on every change, so
+	// these are held apart, as they came, and sent along unchanged with every save: the tick is
+	// there again when the library's tick is taken away. (The page remounts the row whenever a
+	// library tick changes, so "as they came" is current.)
+	let keptIds = $state<number[]>(
+		untrack(() => channel.grantedUserIds.filter((id) => libraryUserIds.includes(id)))
+	);
 	let fedIds = $state<number[]>(
 		untrack(() => links.filter((l) => l.grantedChannelIds.includes(channel.id)).map((l) => l.id))
 	);
@@ -43,10 +62,15 @@
 	function scheduleSave() {
 		clearTimeout(saveTimer);
 		saveTimer = setTimeout(() => form?.requestSubmit(), 300);
+		// After the tick that called this has reached the two lists, whichever handler ran first.
+		queueMicrotask(() => onGrantsChange?.([...new Set([...grantedIds, ...keptIds])], [...fedIds]));
 	}
 	function togglePrivate(e: Event) {
 		priv = (e.currentTarget as HTMLInputElement).checked;
-		if (!priv) grantedIds = []; // public → no grants (matches the server, which clears them)
+		if (!priv) {
+			grantedIds = []; // public → no grants (matches the server, which clears them)
+			keptIds = [];
+		}
 		onPrivateChange?.(priv);
 		scheduleSave();
 	}
@@ -57,7 +81,9 @@
 	method="POST"
 	action="?/setVisibility"
 	class:hidden
-	class="flex items-center gap-2 border-b border-line-soft py-2 last:border-b-0"
+	class="flex items-center gap-2 border-b border-line-soft py-1.5 transition-colors last:border-b-0 hover:bg-base-content/15 {banded
+		? 'bg-base-content/4'
+		: ''}"
 	use:enhance={() => {
 		status = 'saving';
 		// No update() — the row owns its state; re-running the page load on every change would be wasteful.
@@ -74,7 +100,8 @@
 	}}
 >
 	<input type="hidden" name="channelId" value={channel.id} />
-	<span class="min-w-[9rem] flex-1 truncate text-sm font-medium" title={channel.name}
+	<!-- Indented under its library's name, and smaller than it: the library's row is the parent. -->
+	<span class="min-w-[9rem] flex-1 truncate pl-11 text-[13px]" title={channel.name}
 		>{channel.name}</span
 	>
 
@@ -107,17 +134,32 @@
 			class="flex w-20 shrink-0 justify-center"
 			class:hidden={focusUserId !== null && focusUserId !== u.id}
 		>
-			<input
-				type="checkbox"
-				name="grant"
-				value={u.id}
-				bind:group={grantedIds}
-				disabled={!priv}
-				onchange={scheduleSave}
-				class="accent-primary disabled:opacity-25"
-				aria-label={u.username}
-				title={priv ? u.username : `${u.username} — only applies to private channels`}
-			/>
+			{#if priv && libraryUserIds.includes(u.id)}
+				<!-- The whole library is ticked for this user: on and locked (no name, so it is never
+				     submitted; the library's own row is the control). A tick the user had on this very
+				     channel is still sent, so it is there again if the library's tick is taken away. -->
+				{#if keptIds.includes(u.id)}<input type="hidden" name="grant" value={u.id} />{/if}
+				<input
+					type="checkbox"
+					checked
+					disabled
+					class="accent-primary opacity-60"
+					aria-label="{u.username} (whole library shared)"
+					title="{u.username} has the whole library: use the library's row to change"
+				/>
+			{:else}
+				<input
+					type="checkbox"
+					name="grant"
+					value={u.id}
+					bind:group={grantedIds}
+					disabled={!priv}
+					onchange={scheduleSave}
+					class="accent-primary disabled:opacity-25"
+					aria-label={u.username}
+					title={priv ? u.username : `${u.username}: only applies to private channels`}
+				/>
+			{/if}
 		</div>
 	{/each}
 
@@ -133,7 +175,7 @@
 					disabled
 					class="accent-info opacity-60"
 					aria-label="{l.name} (whole library shared)"
-					title="Shared via the whole-library grant — use the library row to change"
+					title="{l.name} has the whole library: use the library's row to change"
 				/>
 			{:else}
 				<input

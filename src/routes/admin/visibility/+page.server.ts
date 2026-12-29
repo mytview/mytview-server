@@ -6,10 +6,13 @@ import {
 	getChannelVisibility,
 	setChannelPrivate,
 	setChannelGrants,
-	grantUserAllPrivateChannels,
-	revokeUserAllChannels,
+	grantUserEverything,
+	revokeUserEverything,
 	setAllChannelsPrivate,
 	setAllChannelsPublic,
+	setLibraryPrivate,
+	setLibraryGrant,
+	libraryGrantsByLibrary,
 	listGrantableUsers
 } from '$lib/server/visibility';
 import {
@@ -31,6 +34,7 @@ export const load: PageServerLoad = ({ locals }) => {
 			id: c.id,
 			name: c.name,
 			library_id: c.library_id ?? null,
+			videoCount: c.video_count,
 			private: v.private,
 			grantedUserIds: v.grantedUserIds
 		};
@@ -43,13 +47,26 @@ export const load: PageServerLoad = ({ locals }) => {
 		grantedChannelIds: [...grantedChannelIds(l.id)],
 		grantedLibraryIds: [...grantedLibraryIds(l.id)]
 	}));
+	// A library's own row: its default for what arrives later, and who has it whole
+	// (library_grants: everything private in it, now and later).
+	const whole = libraryGrantsByLibrary();
 	return {
 		channels,
 		users: listGrantableUsers(),
 		links,
-		libraries: listLibraries().map((l) => ({ id: l.id, name: l.name, format: l.format }))
+		libraries: listLibraries().map((l) => ({
+			id: l.id,
+			name: l.name,
+			format: l.format,
+			newPrivate: l.newPrivate,
+			grantedUserIds: whole.get(l.id) ?? []
+		}))
 	};
 };
+
+/** A library that IS one channel: a movies library is one collection, so the page shows it as one
+ *  row and its tick stands for the channel's tick too. */
+const isOneChannel = (l: { format: string }): boolean => l.format === 'movies';
 
 export const actions: Actions = {
 	setVisibility: async ({ request, locals }) => {
@@ -82,12 +99,46 @@ export const actions: Actions = {
 		const libraryId = Number(data.get('libraryId'));
 		const on = String(data.get('on') ?? '') === '1';
 		const link = Number.isInteger(linkId) ? listLinks('sharer').find((l) => l.id === linkId) : null;
-		if (!link || !Number.isInteger(libraryId) || libraryId <= 0) return fail(400, { error: 'bad request' });
+		const lib = Number.isInteger(libraryId) ? listLibraries().find((l) => l.id === libraryId) : null;
+		if (!link || !lib) return fail(400, { error: 'bad request' });
 		setLinkLibraryGrant(linkId, libraryId, on);
+		// A library that is one channel has one box on the page: off is off for the channel's own
+		// grant too (a movies library shared before whole-library grants existed has only that one).
+		if (!on && isOneChannel(lib)) {
+			for (const c of listChannels(locals.user, libraryId)) setLinkChannelGrant(linkId, c.id, false);
+		}
 		return { ok: true };
 	},
 
-	// Bulk "share everything / nothing" for ONE user across all private channels (select-all per user).
+	// A library's own PRIVATE box: every channel in it, and what arrives later (the library's
+	// "new items" default at /admin/libraries is this same setting).
+	setLibraryVisibility: async ({ request, locals }) => {
+		if (!isOwner(locals.user)) throw error(403);
+		const data = await request.formData();
+		const libraryId = Number(data.get('libraryId'));
+		const flag = String(data.get('private') ?? '');
+		const lib = Number.isInteger(libraryId) ? listLibraries().find((l) => l.id === libraryId) : null;
+		if (!lib || (flag !== '1' && flag !== '0')) return fail(400, { error: 'bad request' });
+		setLibraryPrivate(libraryId, flag === '1');
+		return { ok: true };
+	},
+
+	// Whole-library grant for one user: everything private in the library, now and later.
+	setLibraryGrant: async ({ request, locals }) => {
+		if (!isOwner(locals.user)) throw error(403);
+		const data = await request.formData();
+		const libraryId = Number(data.get('libraryId'));
+		const userId = Number(data.get('userId'));
+		const flag = String(data.get('on') ?? '');
+		const lib = Number.isInteger(libraryId) ? listLibraries().find((l) => l.id === libraryId) : null;
+		const user = Number.isInteger(userId) ? listGrantableUsers().find((u) => u.id === userId) : null;
+		if (!lib || !user || (flag !== '1' && flag !== '0')) return fail(400, { error: 'bad request' });
+		setLibraryGrant(libraryId, userId, flag === '1', isOneChannel(lib));
+		return { ok: true };
+	},
+
+	// Bulk "share everything / nothing" for ONE user: every library whole (so what arrives later is
+	// covered), or nothing at all, per channel and per library.
 	setUserGrants: async ({ request, locals }) => {
 		if (!isOwner(locals.user)) throw error(403);
 		const data = await request.formData();
@@ -96,12 +147,13 @@ export const actions: Actions = {
 		if (!Number.isInteger(userId) || userId <= 0) return fail(400, { error: 'bad user' });
 		if (userId === ownerId()) return fail(400, { error: 'the owner already sees everything' });
 		if (mode !== 'all' && mode !== 'none') return fail(400, { error: 'bad mode' });
-		if (mode === 'all') grantUserAllPrivateChannels(userId);
-		else revokeUserAllChannels(userId);
+		if (mode === 'all') grantUserEverything(userId);
+		else revokeUserEverything(userId);
 		return { bulk: true, userId, mode };
 	},
 
-	// Bulk visibility for the whole library: make every channel private, or every channel public.
+	// Bulk visibility for the whole server: everything private or everything public, each library's
+	// default for what arrives later included.
 	setAllVisibility: async ({ request, locals }) => {
 		if (!isOwner(locals.user)) throw error(403);
 		const mode = String((await request.formData()).get('mode') ?? '');

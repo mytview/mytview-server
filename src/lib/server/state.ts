@@ -181,6 +181,18 @@ CREATE TABLE IF NOT EXISTS libraries (
     created_at  INTEGER NOT NULL
 );
 
+-- WHOLE-LIBRARY grants per user: this account sees everything in the library that is private, what
+-- is in it NOW AND what arrives LATER (a channel or show that appears in the library is covered with
+-- no further action). The per-user twin of fed_library_grants. Access to a private channel =
+-- channel_grants ∪ library_grants of the channel's library (visibility.ts: canSeeChannel and
+-- visibilityClause, the only two places that decide).
+CREATE TABLE IF NOT EXISTS library_grants (
+    library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (library_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_library_grants_user ON library_grants(user_id);
+
 -- ===================== Federation (docs/federation-design.md) =====================
 
 -- Server↔server peering links. One row per DIRECTION: role 'sharer' = we serve this peer via

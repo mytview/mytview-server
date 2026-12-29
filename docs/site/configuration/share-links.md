@@ -48,9 +48,9 @@ One tap on the share button of a video's page makes the link, with 7 days and an
 opens the system share sheet on it. Sharing the same video again hands out the same link, and a link
 that you made and then did not send anywhere is removed again.
 
-For another expiry, a view cap or a password, touch and hold the share button and choose
-**Link options…**, or choose **Link Options…** in the share sheet itself. The password field appears
-only when the server supports it. An app from before this change shows the options first and the share
+For another expiry, a view cap or a password, choose **Link Options…** in the share sheet, or touch
+and hold the share button and choose **Link options…**. On iOS 26.0 to 26.4 that second way is a
+**…** button beside the share button. The password field appears only when the server supports it. An app from before this change shows the options first and the share
 sheet after them.
 
 **Settings → Share links** lists your links and revokes them. With an older server the app opens the
