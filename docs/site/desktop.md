@@ -8,7 +8,7 @@ Docker and no terminal: install it, choose the folder that holds your videos, an
 same server as the [container](/docs/install/), so the same apps connect to it, and you can move
 from one to the other with a backup.
 
-**[Download MytView Desktop 0.4.15](https://github.com/mytview/mytview-server/releases/download/v0.4.15/MytView-Desktop-0.4.15.dmg)**
+**[Download MytView Desktop 0.4.17](https://github.com/mytview/mytview-server/releases/download/v0.4.17/MytView-Desktop-0.4.17.dmg)**
 for a Mac with Apple silicon on macOS 13.5 or later. It is free and open source. There is no
 version for Intel Macs or for Windows.
 

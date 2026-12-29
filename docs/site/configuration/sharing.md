@@ -33,9 +33,10 @@ The boxes on a library's own row are for all of it:
 A dash in a box means "some of it": some channels are private and others are not, or a person has a
 few channels ticked one by one and not the whole library. Ticking a dash makes it the whole.
 
-Unticking a person takes away the whole-library share and nothing else: channels you had ticked for
-them one by one stay ticked. Unticking **Priv** makes everything in the library public, asks first,
-and clears the ticks in that library, so a library made private again later starts with nobody.
+Unticking a person or a server takes them out of the library altogether: the whole-library share
+and any channels you had ticked for them one by one. The page asks first when there are such ticks.
+Unticking **Priv** makes everything in the library public, asks first, and clears the ticks in that
+library, so a library made private again later starts with nobody.
 
 A movies library is one collection, so it is one row with nothing to open.
 

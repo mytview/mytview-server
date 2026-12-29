@@ -71,8 +71,10 @@
 			};
 	}
 
-	// A box on a library's own row: one form each, sent when the box changes. `ask` is for the one
-	// direction that shows more to more people; saying no puts the box back as it was.
+	// A box on a library's own row: one form each, sent when the box changes. `ask` is for a click
+	// that cannot be taken back with another click: making a library public (more is shown to more
+	// people, and its ticks go), and unticking somebody who also has channels ticked one by one
+	// (those go too). Saying no puts the box back as it was.
 	function sendBox(e: Event, was: Tri, ask?: string) {
 		const box = e.currentTarget as HTMLInputElement;
 		if (ask && !confirm(ask)) {
@@ -431,7 +433,7 @@
 										class="flex"
 										use:enhance={afterBulk(
 											us === 'all'
-												? `${u.username} no longer has the whole of ${g.name}.`
+												? `Nothing in ${g.name} is shared with ${u.username} any more.`
 												: `${u.username} has the whole of ${g.name}, now and later.`
 										)}
 									>
@@ -445,13 +447,20 @@
 											checked={us === 'all'}
 											indeterminate={us === 'some'}
 											disabled={ps === 'none' && us === 'none'}
-											onchange={(e) => sendBox(e, us)}
+											onchange={(e) =>
+												sendBox(
+													e,
+													us,
+													us === 'all' && !g.single && userCount(g, u.id) > 0
+														? `${u.username} also has ${userCount(g, u.id)} of ${g.channels.length} in ${g.name} ticked one by one. Unticking the library unticks those too.`
+														: undefined
+												)}
 											class="accent-primary disabled:opacity-25"
 											aria-label="{g.name}: {u.username}"
 											title={ps === 'none' && us === 'none'
 												? `${u.username} sees ${g.name} already: nothing in it is private`
 												: us === 'all'
-													? `${u.username} sees everything in ${g.name}, now and later`
+													? `${u.username} sees everything in ${g.name}, now and later. Untick to share nothing in it with ${u.username}.`
 													: us === 'some'
 														? `${u.username} has ${userCount(g, u.id)} of ${g.channels.length} here, ticked one by one. Tick to share all of ${g.name}, now and later.`
 														: `Share all of ${g.name} with ${u.username}: everything in it now and later`}
@@ -470,7 +479,7 @@
 										class="flex"
 										use:enhance={afterBulk(
 											ls === 'all'
-												? `Stopped sharing the whole of ${g.name} with ${link.name}.`
+												? `Nothing in ${g.name} is shared with ${link.name} any more.`
 												: `Sharing the whole of ${g.name} with ${link.name}, now and later.`
 										)}
 									>
@@ -481,11 +490,18 @@
 											type="checkbox"
 											checked={ls === 'all'}
 											indeterminate={ls === 'some'}
-											onchange={(e) => sendBox(e, ls)}
+											onchange={(e) =>
+												sendBox(
+													e,
+													ls,
+													ls === 'all' && !g.single && linkCount(g, link) > 0
+														? `${link.name}'s server also has ${linkCount(g, link)} of ${g.channels.length} in ${g.name} ticked one by one. Unticking the library unticks those too.`
+														: undefined
+												)}
 											class="accent-info"
 											aria-label="{g.name}: {link.name}"
 											title={ls === 'all'
-												? `${link.name}'s server gets everything in ${g.name}, now and later`
+												? `${link.name}'s server gets everything in ${g.name}, now and later. Untick to share nothing in it with that server.`
 												: ls === 'some'
 													? `${link.name}'s server has ${linkCount(g, link)} of ${g.channels.length} here, ticked one by one. Tick to share all of ${g.name}, now and later.`
 													: `Share all of ${g.name} with ${link.name}'s server: everything in it now and later`}

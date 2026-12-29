@@ -12,6 +12,7 @@ import {
 	setAllChannelsPublic,
 	setLibraryPrivate,
 	setLibraryGrant,
+	libraryChannelIds,
 	libraryGrantsByLibrary,
 	listGrantableUsers
 } from '$lib/server/visibility';
@@ -20,7 +21,8 @@ import {
 	grantedChannelIds,
 	grantedLibraryIds,
 	setLinkChannelGrant,
-	setLinkLibraryGrant
+	setLinkLibraryGrant,
+	clearLinkChannelGrants
 } from '$lib/server/federation';
 import { listLibraries } from '$lib/server/libraries';
 import type { Actions, PageServerLoad } from './$types';
@@ -64,9 +66,6 @@ export const load: PageServerLoad = ({ locals }) => {
 	};
 };
 
-/** A library that IS one channel: a movies library is one collection, so the page shows it as one
- *  row and its tick stands for the channel's tick too. */
-const isOneChannel = (l: { format: string }): boolean => l.format === 'movies';
 
 export const actions: Actions = {
 	setVisibility: async ({ request, locals }) => {
@@ -102,11 +101,9 @@ export const actions: Actions = {
 		const lib = Number.isInteger(libraryId) ? listLibraries().find((l) => l.id === libraryId) : null;
 		if (!link || !lib) return fail(400, { error: 'bad request' });
 		setLinkLibraryGrant(linkId, libraryId, on);
-		// A library that is one channel has one box on the page: off is off for the channel's own
-		// grant too (a movies library shared before whole-library grants existed has only that one).
-		if (!on && isOneChannel(lib)) {
-			for (const c of listChannels(locals.user, libraryId)) setLinkChannelGrant(linkId, c.id, false);
-		}
+		// Off takes the server out of the library altogether, like a user (setLibraryGrant): the
+		// channels ticked for it one by one go too. The box is the top of a tree.
+		if (!on) clearLinkChannelGrants(linkId, libraryChannelIds(libraryId));
 		return { ok: true };
 	},
 
@@ -133,7 +130,7 @@ export const actions: Actions = {
 		const lib = Number.isInteger(libraryId) ? listLibraries().find((l) => l.id === libraryId) : null;
 		const user = Number.isInteger(userId) ? listGrantableUsers().find((u) => u.id === userId) : null;
 		if (!lib || !user || (flag !== '1' && flag !== '0')) return fail(400, { error: 'bad request' });
-		setLibraryGrant(libraryId, userId, flag === '1', isOneChannel(lib));
+		setLibraryGrant(libraryId, userId, flag === '1');
 		return { ok: true };
 	},
 

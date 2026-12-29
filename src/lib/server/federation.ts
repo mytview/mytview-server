@@ -310,6 +310,15 @@ export function setLinkChannelGrant(linkId: number, channelId: string, on: boole
 	else d.prepare('DELETE FROM fed_grants WHERE link_id = ? AND channel_id = ?').run(linkId, channelId);
 }
 
+/** Take a peer out of several channels at once (the sharing page: a library unticked for it). */
+export function clearLinkChannelGrants(linkId: number, channelIds: string[]): void {
+	const d = stateDb();
+	const del = d.prepare('DELETE FROM fed_grants WHERE link_id = ? AND channel_id = ?');
+	d.transaction(() => {
+		for (const id of channelIds) del.run(linkId, id);
+	})();
+}
+
 /** WHOLE-LIBRARY grant: everything in the library, current AND FUTURE (state.fed_library_grants). */
 export function setLinkLibraryGrant(linkId: number, libraryId: number, on: boolean): void {
 	const d = stateDb();

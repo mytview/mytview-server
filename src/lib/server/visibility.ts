@@ -134,16 +134,13 @@ export function setLibraryPrivate(libraryId: number, priv: boolean, now = Date.n
 }
 
 /** WHOLE-LIBRARY grant for one user: everything private in the library, what is in it now and what
- *  arrives later. Turning it off removes only this standing grant: channels ticked one by one for
- *  the user stay ticked (so on and off again is where you started). `alsoChannels` is for a library
- *  that IS one channel (a movies library): there the library's tick and the channel's tick mean the
- *  same thing and the page shows one box, so off has to mean off for both. */
-export function setLibraryGrant(
-	libraryId: number,
-	userId: number,
-	on: boolean,
-	alsoChannels = false
-): void {
+ *  arrives later. Turning it OFF takes the user out of the library altogether: the standing grant
+ *  AND every channel of the library that was ticked for them one by one. The box sits at the top
+ *  of a tree, and unticking it has to untick what is under it. (The first version, 0.4.16, kept
+ *  the channel ticks: the box then fell back to a dash and nothing under it changed, which the
+ *  owner reported as an error the day it was released.) Channels of other libraries and channels
+ *  in no library are not touched. */
+export function setLibraryGrant(libraryId: number, userId: number, on: boolean): void {
 	const lib = Math.trunc(libraryId);
 	const uid = Math.trunc(userId);
 	const s = stateDb();
@@ -151,14 +148,21 @@ export function setLibraryGrant(
 		s.prepare('INSERT OR IGNORE INTO library_grants (library_id, user_id) VALUES (?, ?)').run(lib, uid);
 		return;
 	}
-	const ids = alsoChannels
-		? (db().prepare('SELECT id FROM channels WHERE library_id = ?').all(lib) as { id: string }[])
-		: [];
+	const ids = libraryChannelIds(lib);
 	s.transaction(() => {
 		s.prepare('DELETE FROM library_grants WHERE library_id = ? AND user_id = ?').run(lib, uid);
 		const del = s.prepare('DELETE FROM channel_grants WHERE channel_id = ? AND user_id = ?');
-		for (const c of ids) del.run(c.id, uid);
+		for (const id of ids) del.run(id, uid);
 	})();
+}
+
+/** Every channel of a library, mirrored ones included (read from the index). */
+export function libraryChannelIds(libraryId: number): string[] {
+	return (
+		db().prepare('SELECT id FROM channels WHERE library_id = ?').all(Math.trunc(libraryId)) as {
+			id: string;
+		}[]
+	).map((c) => c.id);
 }
 
 /** Which accounts have each library whole (library id → user ids), for the sharing page. */

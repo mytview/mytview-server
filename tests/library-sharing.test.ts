@@ -150,15 +150,34 @@ describe('a whole library for one account', () => {
 		expect(sees(owner, 'loose')).toBe(true);
 	});
 
-	it('taken away, leaves only what was ticked one by one', () => {
-		const [alpha, beta] = [idOf('Alpha'), idOf('Beta')];
-		vis.setChannelGrants(beta, [friend.id]); // one channel of its own, under the library's tick
+	// The box on a library's row is the top of a tree: unticked, nothing under it stays ticked for
+	// that account. (0.4.16 kept the channel ticks, so the box fell back to a dash and the owner
+	// could not clear a library from its own row.)
+	it("taken away, takes that library's channel ticks with it: that account's, in that library", () => {
+		const [alpha, beta, one] = [idOf('Alpha'), idOf('Beta'), idOf('ShowOne')];
+		vis.setChannelGrants(beta, [friend.id, other.id]); // a channel ticked by itself, under the library's tick
+		vis.setChannelGrants(one, [friend.id]); // a show in another library
+		vis.setChannelGrants('loose', [friend.id]); // a channel in no library
 		vis.setLibraryGrant(chLib, friend.id, false);
 		expect(sees(friend, alpha)).toBe(false);
 		expect(sees(friend, idOf('Gamma'))).toBe(false);
-		expect(sees(friend, beta)).toBe(true); // on and off again is where you started
+		expect(sees(friend, beta)).toBe(false);
 		expect(wholeOf(chLib)).toEqual([]);
+		expect(vis.getChannelVisibility(beta).grantedUserIds).toEqual([other.id]); // somebody else's tick stays
+		expect(sees(other, beta)).toBe(true);
+		expect(sees(friend, one)).toBe(true); // another library is not touched
+		expect(vis.canSeeChannel(friend, 'loose')).toBe(true); // nor a channel in no library
 		vis.setChannelGrants(beta, []);
+		vis.setChannelGrants(one, []);
+		vis.setChannelGrants('loose', []);
+	});
+
+	it('ticked again after that, it is the whole library and nothing ticked one by one', () => {
+		vis.setLibraryGrant(chLib, friend.id, true);
+		expect(sees(friend, idOf('Beta'))).toBe(true);
+		expect(vis.getChannelVisibility(idOf('Beta')).grantedUserIds).toEqual([]);
+		vis.setLibraryGrant(chLib, friend.id, false);
+		expect(sees(friend, idOf('Beta'))).toBe(false);
 	});
 
 	it('an unknown channel, an unknown account and no account see nothing', () => {
@@ -222,9 +241,9 @@ describe('a library that is one channel (movies)', () => {
 		expect(isPrivate(film)).toBe(true);
 		vis.setChannelGrants(film, [friend.id]); // how it was shared before there were library ticks
 		expect(sees(friend, film)).toBe(true);
-		vis.setLibraryGrant(filmLib, friend.id, false, true);
+		vis.setLibraryGrant(filmLib, friend.id, false);
 		expect(sees(friend, film)).toBe(false);
-		vis.setLibraryGrant(filmLib, friend.id, true, true);
+		vis.setLibraryGrant(filmLib, friend.id, true);
 		expect(sees(friend, film)).toBe(true);
 		expect(sees(other, film)).toBe(false);
 	});
@@ -299,8 +318,10 @@ describe('the page', () => {
 		expect(data.libraries.find((l) => l.id === chLib)).toMatchObject({ newPrivate: true, grantedUserIds: [friend.id] });
 		expect(data.libraries.find((l) => l.id === tvLib)?.grantedUserIds).toEqual([]);
 		expect(data.channels.find((c) => c.id === idOf('Films'))?.videoCount).toBe(2);
+		vis.setChannelGrants(idOf('Beta'), [friend.id]); // also ticked by itself
 		expect((await act('setLibraryGrant', owner, { libraryId: String(chLib), userId: String(friend.id), on: '0' })).status).toBe(200);
 		expect(sees(friend, idOf('Gamma'))).toBe(false);
+		expect(sees(friend, idOf('Beta'))).toBe(false); // unticked on the library's row: out of every channel in it
 	});
 
 	it('makes a library public and private', async () => {
@@ -322,11 +343,16 @@ describe('the page', () => {
 		expect((await act('setFedLibraryGrant', owner, { linkId: String(link.id), libraryId: String(filmLib), on: '0' })).status).toBe(200);
 		expect(grantedChannelIds(link.id).has(film)).toBe(false);
 		expect(grantedLibraryIds(link.id).has(filmLib)).toBe(false);
-		// In a library with more than one channel the server's own channel ticks stay.
+		// In a library with more than one channel it is the same rule: off takes the server out of
+		// every channel of that library, and leaves its ticks in another library alone.
 		setLinkChannelGrant(link.id, idOf('Alpha'), true);
+		setLinkChannelGrant(link.id, idOf('ShowOne'), true);
 		await act('setFedLibraryGrant', owner, { linkId: String(link.id), libraryId: String(chLib), on: '1' });
-		await act('setFedLibraryGrant', owner, { linkId: String(link.id), libraryId: String(chLib), on: '0' });
 		expect(grantedChannelIds(link.id).has(idOf('Alpha'))).toBe(true);
+		await act('setFedLibraryGrant', owner, { linkId: String(link.id), libraryId: String(chLib), on: '0' });
+		expect(grantedChannelIds(link.id).has(idOf('Alpha'))).toBe(false);
+		expect(grantedLibraryIds(link.id).has(chLib)).toBe(false);
+		expect(grantedChannelIds(link.id).has(idOf('ShowOne'))).toBe(true);
 		expect((await act('setFedLibraryGrant', owner, { linkId: String(link.id), libraryId: '9999', on: '1' })).status).toBe(400);
 	});
 });
