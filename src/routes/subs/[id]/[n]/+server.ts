@@ -5,7 +5,7 @@ import { canSeeChannel } from '$lib/server/visibility';
 import { shareGrantsMedia } from '$lib/server/share';
 import { verifyMedia } from '$lib/server/mediaToken';
 import { srtToVtt } from '$lib/server/subtitles';
-import { extractEmbeddedVtt, resolveTracks } from '$lib/server/subsembed';
+import { embeddedVtt, resolveTracks } from '$lib/server/subsembed';
 import { readFile } from 'node:fs/promises';
 import type { RequestHandler } from './$types';
 
@@ -37,13 +37,15 @@ export const GET: RequestHandler = async ({ params, url, cookies, locals }) => {
 	const row = (await resolveTracks(params.id))[n];
 	if (!row) throw error(404);
 
-	let body: string;
+	let body: string | ReadableStream<Uint8Array>;
 	if (row.streamIndex != null) {
-		// EMBEDDED track: no file to read — ffmpeg extracts the stream to WebVTT (cached).
+		// EMBEDDED track: no file to read — ffmpeg extracts the stream to WebVTT (cached). The first
+		// time that takes as long as reading the whole video, so the answer starts now and the text
+		// follows: the Android player shows no picture until every track it was given has answered.
 		const m = db()
 			.prepare('SELECT video_path, mtime FROM videos WHERE id = ?')
 			.get(params.id) as { video_path: string; mtime: number };
-		const vtt = await extractEmbeddedVtt(m.video_path, row.streamIndex, m.mtime);
+		const vtt = await embeddedVtt(m.video_path, row.streamIndex, m.mtime);
 		if (vtt === null) throw error(404, 'subtitle track could not be extracted');
 		body = vtt;
 	} else {
@@ -55,7 +57,9 @@ export const GET: RequestHandler = async ({ params, url, cookies, locals }) => {
 		headers: {
 			'content-type': 'text/vtt; charset=utf-8',
 			// Same-origin only; subtitle files are small and change only when the file on disk does.
-			'cache-control': 'private, max-age=3600'
+			'cache-control': 'private, max-age=3600',
+			// nginx holds small answers back until they are complete, unless it is told not to.
+			'x-accel-buffering': 'no'
 		}
 	});
 };

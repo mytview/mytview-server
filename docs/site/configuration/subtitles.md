@@ -16,8 +16,7 @@ captions listed first and forced tracks last.
 Text subtitles inside the container (SubRip, ASS/SSA, mov_text, WebVTT) are extracted on demand and
 cached under `/transcodes/subcache`. Bitmap subtitles (PGS, VobSub) are not offered.
 `EMBEDDED_SUBS=off` turns extraction off; sidecars still work. Extraction reads the whole file once,
-so on slow network storage turning it off is a reasonable choice. A brand-new file may show one track
-fewer on its very first view.
+so on slow network storage turning it off is a reasonable choice.
 
 ## Preferences
 

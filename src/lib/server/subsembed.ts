@@ -237,10 +237,21 @@ export async function embeddedTracks(relPath: string, mtime: number): Promise<Em
  * This is the expensive half of the feature and the cost is unavoidable: pulling one stream out of
  * a Matroska file makes ffmpeg demux the entire container, so a 40-minute episode on network
  * storage is a multi-second, I/O-heavy read — competing with the very file being streamed to the
- * player. Hence three rules, learned the hard way from a server that went unplayable:
- *   1. ONCE PER FILE, EVER — a disk cache, so a restart doesn't redo it.
+ * player. Hence five rules, learned the hard way from a server that went unplayable:
+ *   1. ONCE PER FILE, EVER — a disk cache, so a restart doesn't redo it, and everybody who asks for
+ *      a track while it is being extracted shares that one extraction.
  *   2. ONE AT A TIME — a global queue, so picking captions on two videos can't double the load.
  *   3. Never on the playback path — the result is a small text file once it exists.
+ *   4. ANSWER AT ONCE — the text follows when it is ready (`embeddedVtt`).
+ *   5. ONLY WHILE SOMEBODY WAITS — a track whose last asker hung up is dropped (`leave`).
+ *
+ * Rules 4 and 5 are what rule 3 takes in practice (2026-12-30, seen on an Android TV). The Android
+ * player (media3) opens EVERY listed track when a video starts and shows no picture until each one
+ * has begun to answer. When the answer came only after the extraction, a film with text tracks
+ * inside it started when the player gave up on them: 35 seconds, four tries of eight. And every try
+ * queued the same extraction again, so a film with 16 tracks could leave 64 reads of the whole file
+ * behind. Answered at once the film starts, the player hangs up on the tracks nobody chose, and
+ * those are never extracted. This is server-side on purpose: it corrects every app already shipped.
  */
 const memCache = new Map<string, string>();
 const MEM_CACHE_MAX = 40;
@@ -256,45 +267,134 @@ function queue<T>(fn: () => Promise<T>): Promise<T> {
 const cacheKey = (relPath: string, streamIndex: number, mtime: number) =>
 	createHash('sha1').update(`${relPath}|${streamIndex}|${Math.trunc(mtime)}`).digest('hex');
 
-/** Extract one embedded track as WebVTT. Returns null if ffmpeg isn't there or the track won't convert. */
-export async function extractEmbeddedVtt(
+/** One whole-track extraction under way, shared by every request waiting for that track. */
+interface Extraction {
+	vtt: Promise<string | null>;
+	waiting: number;
+	/** When ffmpeg began reading; null while the extraction is still queued. */
+	startedAt: number | null;
+	stop: AbortController;
+}
+const underway = new Map<string, Extraction>();
+
+/** Somebody who waited this long wanted the track: it is finished and cached even if they left. */
+const WANTED_AFTER_MS = 10_000;
+
+/** How often a waiting answer sends a comment. The Android player gives up after 8 s without a byte,
+ *  and one that has hung up only closes the connection when the next byte arrives. */
+const HEARTBEAT_MS = 1_000;
+
+/** Tracks ffmpeg could not turn into text, and until when not to try again: a player asks several
+ *  times in a row, and each try is another read of the whole file. */
+const failedUntil = new Map<string, number>();
+const RETRY_FAILED_MS = 10 * 60_000;
+
+/**
+ * One embedded track as WebVTT, in the form the /subs route can send: the whole text when it has
+ * been extracted before, null when ffmpeg isn't there or the track won't convert, and otherwise a
+ * STREAM that begins at once (the header, then a comment every second) and ends with the cues.
+ * If the extraction fails, the stream breaks off instead of ending: a complete answer without cues
+ * would say "this track is empty" and be remembered as that.
+ */
+export async function embeddedVtt(
 	relPath: string,
 	streamIndex: number,
 	mtime: number
-): Promise<string | null> {
+): Promise<string | ReadableStream<Uint8Array> | null> {
 	const key = cacheKey(relPath, streamIndex, mtime);
+	const done = await extracted(key);
+	if (done !== null) return done;
+	if ((failedUntil.get(key) ?? 0) > Date.now()) return null;
+	return streamed(key, join(key, relPath, streamIndex));
+}
+
+/** The track's text if it was extracted before: from memory, then from disk. */
+async function extracted(key: string): Promise<string | null> {
 	const hit = memCache.get(key);
 	if (hit !== undefined) return hit;
-
-	const file = SUBS_CACHE_DIR ? path.join(SUBS_CACHE_DIR, `${key}.vtt`) : null;
-	if (file) {
-		try {
-			const cached = await readFile(file, 'utf-8');
-			remember(key, cached);
-			return cached;
-		} catch {
-			/* not cached yet */
-		}
+	if (!SUBS_CACHE_DIR) return null;
+	try {
+		const cached = await readFile(path.join(SUBS_CACHE_DIR, `${key}.vtt`), 'utf-8');
+		remember(key, cached);
+		return cached;
+	} catch {
+		return null; // not extracted yet
 	}
+}
 
-	// Queue behind any extraction already running. Serialising is deliberate: these are I/O-bound
-	// reads of huge files, and running several at once is how a library on any disk stalls playback.
-	const vtt = await queue(() => extractOnce(relPath, streamIndex));
-	if (vtt === null) return null;
+/** Wait for this track with everybody else who does, starting the extraction if nobody has. */
+function join(key: string, relPath: string, streamIndex: number): Extraction {
+	let job = underway.get(key);
+	if (!job) {
+		const stop = new AbortController();
+		const mine: Extraction = { vtt: Promise.resolve(null), waiting: 0, startedAt: null, stop };
+		mine.vtt = queue(async () => {
+			if (stop.signal.aborted) return null;
+			mine.startedAt = Date.now();
+			const vtt = await extractOnce(relPath, streamIndex, stop.signal);
+			if (vtt !== null) await keep(key, vtt);
+			else if (!stop.signal.aborted) rememberFailure(key);
+			return vtt;
+		})
+			.catch(() => null)
+			.finally(() => {
+				if (underway.get(key) === mine) underway.delete(key);
+			});
+		underway.set(key, mine);
+		job = mine;
+	}
+	job.waiting++;
+	return job;
+}
 
+/** One asker less. With nobody left the extraction is dropped, unless it was plainly wanted. */
+function leave(key: string, job: Extraction): void {
+	if (--job.waiting > 0) return;
+	if (job.startedAt !== null && Date.now() - job.startedAt >= WANTED_AFTER_MS) return;
+	job.stop.abort();
+	if (underway.get(key) === job) underway.delete(key); // the next asker starts a fresh one
+}
+
+function streamed(key: string, job: Extraction): ReadableStream<Uint8Array> {
+	const utf8 = new TextEncoder();
+	let heartbeat: ReturnType<typeof setInterval> | undefined;
+	let open = true;
+	return new ReadableStream<Uint8Array>({
+		start(out) {
+			out.enqueue(utf8.encode('WEBVTT\n\n'));
+			heartbeat = setInterval(() => out.enqueue(utf8.encode('NOTE\n\n')), HEARTBEAT_MS);
+			void job.vtt.then((vtt) => {
+				clearInterval(heartbeat);
+				if (!open) return;
+				open = false;
+				if (vtt === null) return out.error(new Error('subtitle track could not be extracted'));
+				out.enqueue(utf8.encode(vtt.replace(/^\uFEFF?WEBVTT[^\n]*\n+/, ''))); // our header is out already
+				out.close();
+			});
+		},
+		// The other end hung up.
+		cancel() {
+			clearInterval(heartbeat);
+			if (!open) return;
+			open = false;
+			leave(key, job);
+		}
+	});
+}
+
+async function keep(key: string, vtt: string): Promise<void> {
 	remember(key, vtt);
-	if (file) {
-		try {
-			await mkdir(path.dirname(file), { recursive: true });
-			// Write-then-rename: a half-written cache file must never be served as a subtitle track.
-			const tmp = `${file}.${process.pid}.tmp`;
-			await writeFile(tmp, vtt, 'utf-8');
-			await rename(tmp, file);
-		} catch {
-			/* cache is an optimisation — a failure here costs a re-extract, nothing more */
-		}
+	if (!SUBS_CACHE_DIR) return;
+	const file = path.join(SUBS_CACHE_DIR, `${key}.vtt`);
+	try {
+		await mkdir(path.dirname(file), { recursive: true });
+		// Write-then-rename: a half-written cache file must never be served as a subtitle track.
+		const tmp = `${file}.${process.pid}.tmp`;
+		await writeFile(tmp, vtt, 'utf-8');
+		await rename(tmp, file);
+	} catch {
+		/* cache is an optimisation — a failure here costs a re-extract, nothing more */
 	}
-	return vtt;
 }
 
 function remember(key: string, vtt: string): void {
@@ -302,7 +402,14 @@ function remember(key: string, vtt: string): void {
 	memCache.set(key, vtt);
 }
 
-function extractOnce(relPath: string, streamIndex: number): Promise<string | null> {
+function rememberFailure(key: string): void {
+	if (failedUntil.size >= PROBE_MEMO_MAX) failedUntil.delete(failedUntil.keys().next().value as string);
+	failedUntil.set(key, Date.now() + RETRY_FAILED_MS);
+}
+
+/** Extract one embedded track as WebVTT. Null if ffmpeg isn't there, the track won't convert, or
+ *  `signal` said that nobody wants it any more. */
+function extractOnce(relPath: string, streamIndex: number, signal: AbortSignal): Promise<string | null> {
 	return new Promise<string | null>((resolve) => {
 		// -map 0:<absolute index> takes exactly the stream ffprobe reported, so the numbering can't
 		// drift between probe and extract the way `0:s:N` (nth subtitle stream) would. -vn -an so
@@ -314,19 +421,20 @@ function extractOnce(relPath: string, streamIndex: number): Promise<string | nul
 			{ stdio: ['ignore', 'pipe', 'ignore'] }
 		);
 		let out = '';
-		const timer = setTimeout(() => proc.kill('SIGKILL'), 120_000); // a stuck read must not pin a slot
+		const kill = () => proc.kill('SIGKILL');
+		const timer = setTimeout(kill, 120_000); // a stuck read must not pin a slot
+		signal.addEventListener('abort', kill, { once: true });
+		const done = (v: string | null) => {
+			clearTimeout(timer);
+			signal.removeEventListener('abort', kill);
+			resolve(v);
+		};
 		proc.stdout.on('data', (d) => {
 			out += d.toString();
-			if (out.length > 8 << 20) proc.kill('SIGKILL'); // a runaway/mislabelled stream, not a subtitle
+			if (out.length > 8 << 20) kill(); // a runaway/mislabelled stream, not a subtitle
 		});
-		proc.on('error', () => {
-			clearTimeout(timer);
-			resolve(null); // ffmpeg missing → same as no track
-		});
-		proc.on('close', (code) => {
-			clearTimeout(timer);
-			resolve(code === 0 && out.trim() ? out : null);
-		});
+		proc.on('error', () => done(null)); // ffmpeg missing → same as no track
+		proc.on('close', (code) => done(code === 0 && out.trim() ? out : null));
 	});
 }
 
@@ -348,7 +456,7 @@ let windowChain: Promise<unknown> = Promise.resolve();
 /**
  * The captions for ONE WINDOW of an embedded track: `fromSec` to `fromSec + PREVIEW_SUB_WINDOW_SEC`.
  *
- * Why this exists: a whole track costs a demux of the entire container (`extractEmbeddedVtt` — tens
+ * Why this exists: a whole track costs a demux of the entire container (`embeddedVtt` — tens
  * of seconds for an episode on network storage), which is fine once when someone sits down to watch
  * and far too much for a pointer resting on a card. A window is not: ffmpeg seeks to the start and
  * stops as soon as the first packet past the end arrives, so it reads a few seconds of the file.
@@ -374,15 +482,8 @@ export async function extractEmbeddedWindow(
 	signal?: AbortSignal
 ): Promise<string | null> {
 	const fullKey = cacheKey(relPath, streamIndex, mtime);
-	const full = memCache.get(fullKey);
-	if (full !== undefined) return full;
-	if (SUBS_CACHE_DIR) {
-		try {
-			return await readFile(path.join(SUBS_CACHE_DIR, `${fullKey}.vtt`), 'utf-8');
-		} catch {
-			/* the whole track was never extracted — take a window */
-		}
-	}
+	const full = await extracted(fullKey);
+	if (full !== null) return full;
 
 	const from = Number.isFinite(fromSec) ? Math.max(0, Math.floor(fromSec)) : 0;
 	const key = `${fullKey}|${from}`;

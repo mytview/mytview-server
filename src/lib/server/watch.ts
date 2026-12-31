@@ -31,10 +31,39 @@ export function inOrder<T>(key: string, job: () => Promise<T>): Promise<T> {
 	return run;
 }
 
+/** What a write changes: only the fields it names. */
+export interface WatchPatch {
+	position?: number;
+	watched?: boolean;
+}
+
+/**
+ * What a client's write says, read from the request body; null when it says nothing. Both watch
+ * routes read their body here.
+ *
+ * A BARE `{position: 0}` SAYS NOTHING. It is what a player's clock reads before the video has
+ * started, and a client that reports its clock on closing sends it then: the Apple apps up to 1.4 do,
+ * and the web page did until 0.4.18. Storing it wiped the place the viewer had, for having opened a
+ * film and closed it again before the first picture. Ignoring it here corrects every app already
+ * installed. Going back to the start still works: one second of playback reports a real position, and
+ * `{watched: false, position: 0}` clears a resume point on purpose. (The Plex import calls
+ * `saveWatch` itself: a 0 from there would be a statement.)
+ */
+export function readPatch(body: unknown): WatchPatch | null {
+	const b = (body ?? {}) as { position?: unknown; watched?: unknown };
+	const patch: WatchPatch = {};
+	if (typeof b.watched === 'boolean') patch.watched = b.watched;
+	if (typeof b.position === 'number' && Number.isFinite(b.position)) {
+		const position = Math.max(0, b.position);
+		if (position > 0 || patch.watched !== undefined) patch.position = position;
+	}
+	return patch.position === undefined && patch.watched === undefined ? null : patch;
+}
+
 /** Does this write let the POSITION decide the watched flag (the rewatch rule below)? True for a
  *  real mid-video position that says nothing about the flag. The watch routes ask first, so only
  *  those writes pay for the file's real length (playduration.ts). */
-export function positionDecides(patch: { position?: number; watched?: boolean }): boolean {
+export function positionDecides(patch: WatchPatch): boolean {
 	return patch.watched === undefined && patch.position !== undefined && patch.position > 5;
 }
 
@@ -48,7 +77,7 @@ export function positionDecides(patch: { position?: number; watched?: boolean })
 export function saveWatch(
 	userId: number,
 	videoId: string,
-	patch: { position?: number; watched?: boolean },
+	patch: WatchPatch,
 	duration?: number | null
 ): void {
 	const cur = getWatch(userId, videoId);

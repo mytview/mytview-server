@@ -93,6 +93,9 @@ interface Session {
 	scaleStep: number;   // SCALE_LADDER rung in use (0 = source resolution)
 	audio: number | null; // absolute index of the audio stream to encode (the file's DEFAULT one); null = ffmpeg picks
 	reqAudio: number | null; // what the CALLER asked for (null = "whatever the file defaults to") — the reuse key
+	/** The name the asking player gave itself (contract §HLS `player`), null for a client that sends none.
+	 *  It is what tells "this viewer changed the language" from "somebody else watches the same film". */
+	player: string | null;
 	/** STREAM-COPY session: video + audio copied untouched into TS segments cut at the SOURCE's keyframes
 	 *  (no encode, original quality, ~I/O cost). Text/data tracks are dropped — the whole point for the
 	 *  text-stream-heavy containers that choke a 2018 Samsung demuxer (contract §preferHls). */
@@ -921,9 +924,12 @@ export async function startHlsSession(
 	/** Narrow the AUDIO copy allowlist to what THIS client decodes (contract §HLS `copya`): a phone
 	 *  without an AC-3/E-AC-3 decoder asks `copya=aac,mp3`, and such a track is encoded to AAC while
 	 *  the video is still copied. null = every codec TS carries. */
-	copyAudio: Set<string> | null = null
+	copyAudio: Set<string> | null = null,
+	/** The player asking, by the name it gave itself (contract §HLS `player`). Asking for another sound
+	 *  track ends the stream the same player had. */
+	player: string | null = null
 ): Promise<{ sid: string; playlist: string } | null> {
-	return startHlsSessionImpl(videoId, fed, audioIndex, wantCopy, copyVideo, download, fmp4, probe, copyAudio);
+	return startHlsSessionImpl(videoId, fed, audioIndex, wantCopy, copyVideo, download, fmp4, probe, copyAudio, player);
 }
 
 async function startHlsSessionImpl(
@@ -938,7 +944,8 @@ async function startHlsSessionImpl(
 	download: boolean,
 	fmp4: boolean,
 	probe = false,
-	copyAudio: Set<string> | null = null
+	copyAudio: Set<string> | null = null,
+	player: string | null = null
 ): Promise<{ sid: string; playlist: string } | null> {
 	if (!HLS_DIR) return null;
 	const copyKey = wantCopy ? `${[...(copyVideo ?? [])].sort().join(',')}|${[...(copyAudio ?? [])].sort().join(',')}` : '';
@@ -958,11 +965,24 @@ async function startHlsSessionImpl(
 			s.copyKey === copyKey && // …and a copy for one client's decoders is not a copy for another's
 			s.download === download &&
 			s.fmp4 === (fmp4 && s.copy) &&
+			s.player === player && // …nor one player's stream another's: the first may end it (below)
 			!s.everFetched &&
 			Date.now() - s.createdAt < 20_000
 		) {
 			s.lastAccess = Date.now();
 			return { sid: s.id, playlist: buildPlaylist(s) };
+		}
+	}
+	// The same player asking for ANOTHER sound track has left the stream it had. Nobody will ask for its
+	// parts again, but its encoder would run on beside the new one until it is two minutes of film ahead or
+	// idle for a minute, holding one of the few encoder slots: a second change of language was slower than
+	// the first. Only another TRACK ends it: browsers ask twice for the playlist they are playing.
+	// Done before the first await, so two quick changes are taken in the order they arrive.
+	if (player != null) {
+		for (const s of sessions.values()) {
+			if (s.player !== player || s.videoId !== videoId || s.reqAudio === audioIndex) continue;
+			destroySession(s);
+			sessions.delete(s.id);
 		}
 	}
 	const row = db().prepare('SELECT video_path, duration FROM videos WHERE id = ?').get(videoId) as
@@ -1075,7 +1095,7 @@ async function startHlsSessionImpl(
 	sessions.set(sid, {
 		// An explicitly CHOSEN track wins over the file's default. Validated by the caller against the
 		// file's real streams, so this can only ever be one of them.
-		id: sid, videoId, srcAbs, dir, duration: bounds ? copyEnd : duration, audio: audioIndex ?? probed.audio, reqAudio: audioIndex,
+		id: sid, videoId, srcAbs, dir, duration: bounds ? copyEnd : duration, audio: audioIndex ?? probed.audio, reqAudio: audioIndex, player,
 		active: null, createdAt: Date.now(), lastAccess: Date.now(), lastFetched: 0, everFetched: false,
 		fed, frontier: 0, paused: false, hdr, pq: probed.pq, width: probed.width, height: probed.height,
 		// A download ENCODE (never a copy — copies are untouched bytes) tops out at the 1080p box: on a
@@ -1124,6 +1144,11 @@ function buildPlaylist(s: Session): string {
 /** The federation attribution (if any) of a live session — for the segment route's metering. */
 export function hlsSessionFed(sid: string): { linkId: number; key: string } | null {
 	return sessions.get(sid)?.fed ?? null;
+}
+
+/** Is there still a stream behind this id? false once it was idle too long, or its player moved on. */
+export function hlsSessionLive(sid: string): boolean {
+	return sessions.has(sid);
 }
 
 /** The fMP4 init section of a copy session (ensures a run has started, waits for its file). null for

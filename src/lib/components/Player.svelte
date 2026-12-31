@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { watchForStuck } from '$lib/stuckVideo';
+	import { canPlayHls, newPlayerId, OWN_PLAYER_MAX_PAUSE_MS, prefersOwnHls } from '$lib/hlsPlayer';
 	import { goto, invalidateAll } from '$app/navigation';
 	import { fmtDuration } from '$lib/format';
 	import { noteWatch } from '$lib/watchStore';
@@ -84,8 +85,11 @@
 	const hlsBase = $derived(hlsUrl ?? `/hls/v/${encodeURIComponent(id)}/index.m3u8`);
 	// `&a=<stream index>` asks the server to encode THAT audio track — the only way to change audio,
 	// since the browser plays whichever stream the container leads with and offers no way to switch.
+	// `player=` says who is asking: with another track the server ends the stream this player had, instead
+	// of encoding both (contract §HLS).
+	const playerId = newPlayerId();
 	const hlsSrc = $derived(
-		audioIndex == null ? hlsBase : hlsBase + (hlsBase.includes('?') ? '&' : '?') + `a=${audioIndex}`
+		`${hlsBase}${hlsBase.includes('?') ? '&' : '?'}player=${playerId}${audioIndex == null ? '' : `&a=${audioIndex}`}`
 	);
 	let refreshTried = false; // one-shot remote URL refresh per mount
 
@@ -159,21 +163,24 @@
 	 * Switch audio track. The browser cannot do this — it plays whichever stream the container leads
 	 * with — so the server re-encodes with the chosen one and we move to that HLS stream, resuming at
 	 * the same second. Choosing the file's default returns to direct play, which costs the server
-	 * nothing.
+	 * nothing, unless this browser cannot play the original.
 	 */
 	function selectAudio(index: number | null) {
 		audioOpen = false;
 		if (index === audioIndex) return;
-		const at = videoEl?.currentTime ?? 0;
+		const at = place();
 		audioIndex = index;
 		const isDefault = index == null || !!audioTracks.find((t) => t.index === index)?.default;
-		if (isDefault && !onHls) {
-			// The file's own default is what direct play already gives — no transcode needed.
-			retryFromPos = at;
-			videoEl?.load();
-			return;
-		}
-		void switchToHls(at);
+		if (isDefault && !preferCompat && !originalFailed) void backToOriginal(at);
+		else void switchToHls(at);
+	}
+	async function backToOriginal(at: number) {
+		teardownHls();
+		startNextAt(at);
+		hasPlayed = false; // about the stream; the original has yet to show a frame, or to fail
+		await tick(); // the src attribute is the original again
+		videoEl?.load();
+		videoEl?.play?.().catch(() => {});
 	}
 	/** Re-apply the remembered language to whatever this video happens to offer. */
 	function restoreSubChoice() {
@@ -236,19 +243,43 @@
 	}
 
 	// --- fallback-on-failure (for sources the web <video> can't decode) ---
-	// On-the-fly HLS (live transcode): onHls = playing the HLS stream; hlsNative = Safari's native
-	// HLS via the src attribute vs hls.js over MSE (Chrome/Firefox — the <video> gets no src, hls.js drives it).
+	// On-the-fly HLS (live transcode): onHls = playing the HLS stream; hlsNative = the browser's own player
+	// via the src attribute (Safari) vs hls.js over MSE (everybody else — the <video> gets no src, hls.js
+	// drives it). Which one, and why Chrome's own is not used: `$lib/hlsPlayer`.
 	let onHls = $state(false);
 	let hlsNative = $state(false);
 	let hlsInst: Hls | null = null; // the hls.js instance (MSE path) — destroyed on teardown
+	let hlsTurn = 0; // counts starts and teardowns, so a start that had to wait knows it was overtaken
+	let originalFailed = false; // the original was tried and given up: no way back to it
 	let codecFail = $state(false); // original couldn't decode and this server has no HLS → honest error
 	let hlsFailed = $state(false); // the live HLS path exhausted recovery → a simple, honest error
 	let hlsRecoveries = 0; // bounded hls.js self-heals (recoverMediaError / startLoad) before giving up
 	let hlsNetFails = 0; // consecutive FATAL network errors on the HLS path (see the ERROR handler)
-	// Where a re-sourced HLS stream should resume: the element's clock, or the last ontimeupdate if a
-	// failed load has already reset it to 0.
-	const resumePos = () => (videoEl && videoEl.currentTime > 0 ? videoEl.currentTime : lastPos);
 	const MAX_HLS_RECOVERIES = 3;
+	/** Where the viewer is. Not simply the element's clock: until what is loaded in it has really played,
+	 *  that can say 0 (a stream that is starting, a change of sound track, a failed load; Chrome also goes on
+	 *  saying it while a page that was hidden before the first picture stays hidden), and the 0 was taken for
+	 *  a place. A film whose language was changed before its first picture started over, and one that was
+	 *  opened and left again before it lost its resume point. */
+	function place(): number {
+		return clockRuns() ? videoEl.currentTime : lastPos;
+	}
+	const clockRuns = () => !!videoEl && videoEl.readyState >= 1 && (sourcePlayed || videoEl.currentTime > 0);
+	/** Whatever is loaded next starts here (onLoaded seeks there). */
+	function startNextAt(at: number) {
+		retryFromPos = lastPos = at;
+	}
+	/** A stream that is replaced during a pause stays paused: hls.js goes on filling its buffer after a pause,
+	 *  so it can find the stream gone much later (a laptop opened again in the morning), and the film started
+	 *  by itself. */
+	let stayPaused = false;
+	function keepPaused(paused: boolean) {
+		stayPaused = paused;
+		if (videoEl) videoEl.autoplay = !paused; // the attribute starts whatever is loaded
+	}
+	function playLoaded() {
+		if (!stayPaused) videoEl?.play?.().catch(() => {});
+	}
 
 	// Mid-playback recovery: a DECODE error AFTER the video has been playing is a bad spot in the FILE — most
 	// often a splice (a promo cut out by yt-dlp leaves a broken GOP + brief a/v desync at the join). Retrying
@@ -257,8 +288,10 @@
 	// decodes (pos 0) → straight to the HLS fallback. Progressive + bounded; only unclearable breakage falls back.
 	const SKIP_SECONDS = 2; // how far to jump past the bad spot on each attempt
 	const MAX_DECODE_SKIPS = 6; // stop after ~12s of unclearable breakage → fall back to HLS
-	let lastPos = 0; // last playback position (ontimeupdate)
+	// The viewer's place: the last one played (ontimeupdate), or the one being loaded.
+	let lastPos = untrack(() => resumePosition ?? 0);
 	let hasPlayed = false; // true once a frame actually decoded (onplaying) — a pos-0 decode failure never sets it
+	let sourcePlayed = false; // the same about what is loaded NOW: every load starts it over (see place)
 	let decodeRetries = 0; // skips taken at the current bad spot
 	let retryFromPos = -1; // >=0 while recovering: onLoaded seeks here (the skip target) instead of the resume point
 
@@ -315,6 +348,14 @@
 			`[mytview build=skip] media error code=${err?.code ?? '?'} pos=${Math.round(lastPos)}s hls=${onHls} retries=${decodeRetries} — ${err?.message ?? ''}`
 		);
 		if (hlsFailed) return; // already gave up on HLS (the element has no source) — ignore stray errors
+		if (hlsInst) return; // hls.js owns recovery via its ERROR handler → ignore the element's echo
+		if (onHls) {
+			// The browser's own player hits the wall every stream does: a pause longer than the server keeps one.
+			// Never fall back to the (undecodable) original from here, that just loops: get a new stream (bounded
+			// by the shared budget) before conceding.
+			if (hlsRecoveries++ < MAX_HLS_RECOVERIES) return void renewHls();
+			return giveUpHls(); // recovery exhausted → a simple, honest error
+		}
 		// Remote (federated) source: the peer-signed URLs expire (12–24h media / 2–4h HLS), and an
 		// expired signature surfaces as a fake decode/network error. Before any fallback ladder,
 		// refresh the page data ONCE — the load re-mints absolute URLs from the peer. A real failure
@@ -325,16 +366,6 @@
 			await invalidateAll();
 			videoEl?.load();
 			videoEl?.play?.().catch(() => {});
-			return;
-		}
-		if (onHls) {
-			// We're on the live HLS path — never fall back to the (undecodable) original; that just loops.
-			if (await sessionEnded()) return toLogin();
-			if (hlsInst) return; // hls.js owns recovery via its ERROR handler → ignore the element's echo
-			// Native (Safari/iOS) HLS has no recovery hook, but it hits the same GC'd-session wall: re-mint
-			// the playlist (bounded by the shared budget) before conceding.
-			if (hlsRecoveries++ < MAX_HLS_RECOVERIES) return void switchToHls(resumePos(), true);
-			giveUpHls(); // recovery exhausted → a simple, honest error
 			return;
 		}
 		const code = err?.code;
@@ -355,6 +386,7 @@
 	}
 	/** The original cannot be played here: the live stream when this server has one, else say so. */
 	function failOpen() {
+		originalFailed = true;
 		if (hlsEnabled) return void switchToHls(); // live transcode → starts in seconds, no prompt
 		codecFail = true; // no fallback on this server (HLS disabled) → honest error
 	}
@@ -384,61 +416,100 @@
 	// plays looped forever, minting a server session per attempt until the server's session table was
 	// full and every playlist 404'd (field 2026-09-13: 4K HEVC MKV, `retries=0` on every line). Only a
 	// fresh start (fail-open, audio switch, Try again) or real playback (onPlaying) refills it.
-	async function switchToHls(resumeAt = -1, recovery = false) {
-		if (resumeAt >= 0) retryFromPos = resumeAt; // onLoaded seeks here once the new stream is ready
+	async function switchToHls(resumeAt = -1, recovery = false, paused = false) {
+		if (onHls && resumeAt < 0) return; // already streaming, and nothing else was asked for
+		keepPaused(paused);
+		if (resumeAt < 0 && hasPlayed) resumeAt = place(); // carry on from here, not from the resume point
+		if (resumeAt >= 0) startNextAt(resumeAt);
 		// Already streaming? An audio change means a DIFFERENT encode, so tear the session down and
 		// re-attach rather than trying to swap a track inside a running one.
-		if (onHls) {
-			if (resumeAt < 0) return;
-			teardownHls();
-			await tick();
-		}
+		teardownHls();
+		const turn = hlsTurn;
 		codecFail = false;
 		hlsFailed = false;
 		hlsNetFails = 0; // a fresh session → fresh network-failure streak (the recovery budget stays spent)
 		if (!recovery) hlsRecoveries = 0;
-		if (videoEl?.canPlayType('application/vnd.apple.mpegurl')) {
-			hlsNative = true; // Safari / iOS: native HLS via the src attribute (required on iOS, and lighter)
-			onHls = true;
-			await tick(); // let the src flip to the .m3u8 playlist
-			videoEl?.load();
-			videoEl?.play?.().catch(() => {});
-			return;
-		}
+		onHls = true; // from here on the <video> has no src of the original's
+		if (prefersOwnHls(videoEl)) return playHlsItself();
 		try {
-			const { default: HlsCtor } = await import('hls.js'); // lazy: kept out of the initial bundle
-			if (!HlsCtor.isSupported()) return void (codecFail = true); // no MSE → nothing left to try
-			onHls = true;
+			// Lazy: kept out of the initial bundle. The LIGHT build, because the full one also manages caption
+			// tracks: whenever a stream ends it switches every text track of the <video> off and empties it, so
+			// the captions of this page were gone after a change of sound track. Our streams carry none.
+			const { default: HlsCtor } = await import('hls.js/light');
+			if (turn !== hlsTurn) return; // another start, or the page was left, while that loaded
+			if (!HlsCtor.isSupported()) return void withoutHlsJs();
 			await tick(); // remove the <video> src attribute before hls.js attaches (avoid a double load)
-			// Match the server's on-the-fly segment wait (45s): a slow NAS's first segment / cold far-seek can
-			// take that long, and hls.js's default fragLoadingTimeOut (20s) would abort into a false failover.
-			const inst = new HlsCtor({ fragLoadingTimeOut: 60_000, manifestLoadingTimeOut: 20_000 });
+			if (turn !== hlsTurn) return;
+			const inst = new HlsCtor({
+				// Match the server's on-the-fly segment wait (45s): a slow NAS's first segment / cold far-seek can
+				// take that long, and hls.js's default (20s) would abort into a false failover.
+				fragLoadingTimeOut: 60_000,
+				manifestLoadingTimeOut: 20_000,
+				// Told where to begin, the first part it asks for is the viewer's. Left to find out from onLoaded's
+				// seek it asks for part 0 first, and the server starts its encoder twice.
+				startPosition: retryFromPos >= 0 ? retryFromPos : (resumePosition ?? -1)
+			});
 			hlsInst = inst;
 			inst.on(HlsCtor.Events.ERROR, (_e, data) => {
-				if (!data.fatal) return; // non-fatal → hls.js self-heals
+				if (inst !== hlsInst) return; // a last word from a stream that has been replaced
+				// The server no longer has this stream: it was paused for longer than HLS_SESSION_TTL. The sid is
+				// random, so it cannot be resurrected; only a new playlist mints a new one. hls.js would go on
+				// asking for the same parts.
+				const gone = data.response?.code === 410;
+				if (!data.fatal && !gone) return; // non-fatal → hls.js self-heals
 				if (hlsRecoveries >= MAX_HLS_RECOVERIES) return void giveUpHls(); // recovery exhausted
 				hlsRecoveries++;
 				// A segment 503 while the on-the-fly transcode catches up → resume loading; anything else
 				// (a malformed / out-of-DTS-sequence fragment at a splice) → flush + re-append past it.
-				if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR) {
-					// TWO network failures in a row is not a blip — it's a DEAD SESSION. Pause longer than
-					// HLS_SESSION_TTL and the server destroys the session behind this playlist; the sid is
-					// random, so it cannot be resurrected and every segment URL in hand 503s forever, which
-					// startLoad() can only re-hit (field 2026-08-26: paused a while, resumed, played ~5s off
-					// the buffer, then "couldn't play this video"). Re-fetch the PLAYLIST instead — that mints
-					// a fresh session, and onLoaded seeks back to where we were.
-					if (hlsNetFails++ === 0) inst.startLoad();
-					else setTimeout(() => switchToHls(resumePos(), true), 0); // never tear down inside hls.js's own handler
-				} else inst.recoverMediaError();
+				if (gone || data.type === HlsCtor.ErrorTypes.NETWORK_ERROR) {
+					// TWO network failures in a row is not a blip either: a server that does not say 410 (a
+					// federated peer of an older version), or one that was restarted (field 2026-08-26: paused a
+					// while, resumed, played ~5s off the buffer, then "couldn't play this video").
+					if (!gone && hlsNetFails++ === 0) inst.startLoad();
+					else setTimeout(renewHls, 0); // never tear down inside hls.js's own handler
+				} else {
+					startNextAt(place()); // the media is re-attached: onLoaded must not go to the resume point
+					keepPaused(!!videoEl?.paused);
+					inst.recoverMediaError();
+				}
 			});
-			inst.loadSource(hlsSrc);
+			inst.loadSource(`${hlsSrc}&gone=1`); // …and be told when the stream is over (410, contract §HLS)
 			inst.attachMedia(videoEl);
-			videoEl?.play?.().catch(() => {});
+			playLoaded();
 		} catch {
-			codecFail = true; // hls.js failed to load → nothing left to try
+			if (turn === hlsTurn) void withoutHlsJs(); // hls.js failed to load, or to start
 		}
 	}
+	/** The browser plays the playlist itself, through the src attribute. */
+	async function playHlsItself() {
+		hlsNative = true;
+		await tick(); // let the src flip to the .m3u8 playlist
+		videoEl?.load();
+		playLoaded();
+	}
+	/** No hls.js here: the browser's own player where it has one, else there is nothing left to try. */
+	function withoutHlsJs() {
+		hlsInst?.destroy();
+		hlsInst = null;
+		if (canPlayHls(videoEl)) return void playHlsItself();
+		teardownHls();
+		codecFail = true;
+	}
+	/** The stream died under the player (the server no longer has it, or could not be reached): a new
+	 *  playlist mints a new one, and playback carries on from the same place. */
+	async function renewHls() {
+		const turn = hlsTurn;
+		const paused = !!videoEl?.paused;
+		if (await sessionEnded()) return toLogin();
+		// A federated stream is signed by the peer, for a few hours: a fresh page load gets a new signature.
+		if (remote && !refreshTried) {
+			refreshTried = true;
+			await invalidateAll();
+		}
+		if (turn === hlsTurn) void switchToHls(place(), true, paused && !!videoEl?.paused);
+	}
 	function teardownHls() {
+		hlsTurn++;
 		hlsInst?.destroy();
 		hlsInst = null;
 		onHls = false;
@@ -448,17 +519,10 @@
 		teardownHls();
 		hlsFailed = true; // a simple, honest error (with Try again)
 	}
-	function retryHls() {
-		teardownHls();
-		hlsFailed = false;
-		hlsRecoveries = 0;
-		hlsNetFails = 0;
-		void switchToHls();
-	}
 	// Real playback started → any failure overlay is stale (HLS recovered, or the compat copy kicked in) and a
 	// fresh recovery budget is due for a later, unrelated glitch. Also records that a frame actually decoded.
 	function onPlaying() {
-		hasPlayed = true;
+		hasPlayed = sourcePlayed = true;
 		endStuckWatch();
 		codecFail = false;
 		hlsFailed = false;
@@ -490,6 +554,7 @@
 	}
 
 	function onLoaded() {
+		sourcePlayed = false;
 		restoreSubChoice();
 		videoEl?.textTracks?.addEventListener?.('change', onTrackChange);
 		beginStuckWatch(); // a no-op on the live stream and once a frame has played
@@ -497,7 +562,7 @@
 		// resume point, and no "resumed at" chrome (the user never left).
 		if (retryFromPos >= 0 && videoEl) {
 			videoEl.currentTime = retryFromPos;
-			videoEl.play?.().catch(() => {});
+			playLoaded();
 			return;
 		}
 		// Resume to the server-decided point (already gated for watched / too-near-start / too-near-end).
@@ -508,6 +573,7 @@
 	}
 
 	function onTime() {
+		if (!clockRuns()) return;
 		const t = videoEl.currentTime;
 		lastPos = t;
 		// Recovered well past a retried failure → clear the retry budget so a later, unrelated glitch gets its own.
@@ -537,7 +603,7 @@
 	function saveNow() {
 		// No `!watched` gate — same reason as the throttled write above (the exit save is exactly the
 		// one that captures "skipped to the middle, watched a bit, left").
-		if (videoEl && !videoEl.ended) post({ position: videoEl.currentTime });
+		if (videoEl && !videoEl.ended) post({ position: place() });
 	}
 
 	function onEnded() {
@@ -555,12 +621,12 @@
 	function toggleWatched() {
 		watched = !watched;
 		// Marking watched clears resume server-side; un-marking keeps the current spot to resume from.
-		post(watched ? { watched: true } : { watched: false, position: videoEl?.currentTime ?? 0 });
+		post(watched ? { watched: true } : { watched: false, position: place() });
 	}
 
 	function startOver() {
 		if (videoEl) {
-			videoEl.currentTime = 0;
+			videoEl.currentTime = lastPos = 0;
 			resumedAt = 0;
 			videoEl.play?.();
 		}
@@ -669,18 +735,39 @@
 		wakeLock = null;
 	}
 
+	let pausedSince = 0; // ms; 0 = not paused
 	function onPlay() {
+		const pausedFor = pausedSince ? Date.now() - pausedSince : 0;
+		pausedSince = 0;
+		keepPaused(false);
+		if (hlsNative && pausedFor >= OWN_PLAYER_MAX_PAUSE_MS) void switchToHls(place(), true);
 		setMediaMetadata(); // (re)assert now-playing info; iOS shows it only while actually playing
 		setPlaybackState('playing');
 		acquireWakeLock();
 	}
 	function onPause() {
+		pausedSince = Date.now();
 		saveNow();
 		setPlaybackState('paused');
 		releaseWakeLock();
 	}
 
+	/** The page arrives with the <video> in it and the browser loads it at once, before this script runs. What
+	 *  happened until then raised events nobody heard: a file that has loaded (its resume point was never
+	 *  applied, so the film started over and THAT was saved as the viewer's place), or one that cannot be
+	 *  played (nothing took over and the player stayed black). */
+	function catchUp() {
+		if (!videoEl) return;
+		if (videoEl.error) return void onError();
+		if (videoEl.readyState < 1) return; // the events are still to come
+		onLoaded();
+		if (videoEl.paused) return;
+		onPlay();
+		if (videoEl.readyState >= 3) onPlaying();
+	}
+
 	onMount(() => {
+		catchUp();
 		// If we arrived by auto-advance keep the counter; a manual arrival resets the unattended run.
 		if (sessionStorage.getItem(ADVANCING_KEY)) sessionStorage.removeItem(ADVANCING_KEY);
 		else sessionStorage.setItem(ADVANCE_KEY, '0');
@@ -708,8 +795,8 @@
 	onDestroy(() => {
 		clearTimer();
 		endStuckWatch();
+		saveNow(); // before the teardown: hls.js empties the <video>, and its clock with it
 		teardownHls(); // stop + free the hls.js instance (MSE path) if we were on the live HLS stream
-		saveNow();
 		releaseWakeLock(); // don't leave the screen pinned awake after leaving the player
 		setPlaybackState('none'); // clear the now-playing state when leaving; a remount re-asserts it
 	});
@@ -737,7 +824,13 @@
 		onerror={onError}
 		class={videoClass}
 		poster={thumbPath ? `/thumb/${encodeURIComponent(id)}` : undefined}
-		src={onHls ? (hlsNative ? hlsSrc : undefined) : hlsFailed ? undefined : mediaSrc}
+		src={onHls
+			? hlsNative
+				? hlsSrc
+				: undefined
+			: hlsFailed || (preferCompat && !autoHlsTried)
+				? undefined
+				: mediaSrc}
 	>
 		{#each subtitles as t, i (t.url)}
 			<track kind={t.kind} label={t.label} srclang={t.lang ?? undefined} src={t.url} />
@@ -753,7 +846,7 @@
 				<p class="mt-1 font-mono text-[11px] text-faint">The compatible stream didn't load.</p>
 			</div>
 			<button
-				onclick={retryHls}
+				onclick={() => switchToHls()}
 				class="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-content hover:opacity-90"
 				>Try again</button
 			>

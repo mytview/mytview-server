@@ -60,9 +60,12 @@ export const GET: RequestHandler = async ({ params, url, locals, getClientAddres
 	const probe = url.searchParams.get('probe') === '1';
 	// ?fmt=fmp4: CMAF segments for a COPY — what Apple needs to take HEVC untouched (contract §HLS).
 	const fmp4 = url.searchParams.get('fmt') === 'fmp4';
+	// ?player=<name>: which player is asking, by a random name it gave itself (contract §HLS). Not part of the
+	// signature either: all it can do is end a stream that was started under the same name, for this video.
+	const player = /^[\w-]{8,64}$/.exec(url.searchParams.get('player') ?? '')?.[0] ?? null;
 	let s: Awaited<ReturnType<typeof startHlsSession>>;
 	try {
-		s = await startHlsSession(params.id, fedRef, audioIndex, wantCopy, copyVideo, download, fmp4, probe, copyAudio);
+		s = await startHlsSession(params.id, fedRef, audioIndex, wantCopy, copyVideo, download, fmp4, probe, copyAudio, player);
 	} catch (e) {
 		// The transcode volume is full / unwritable: a service condition (503), logged once a minute by
 		// the engine — not the unexplained 500 + stack trace this used to be (production 2026-09-21).
@@ -81,7 +84,11 @@ export const GET: RequestHandler = async ({ params, url, locals, getClientAddres
 		if (download) console.warn(`[mytview] HLS: download playlist for ${params.id} refused (404: no session — unknown video, unreadable file or no duration)`);
 		throw error(404);
 	}
-	return new Response(s.playlist, {
+	// ?gone=1: "tell me plainly when the stream is over" (contract §HLS): every part's address says so too, and
+	// the segment route then answers 410 for a stream that no longer exists.
+	const playlist =
+		url.searchParams.get('gone') === '1' ? s.playlist.replace(/^\/hls\/s\/.+$/gm, '$&&gone=1') : s.playlist;
+	return new Response(playlist, {
 		headers: { 'content-type': 'application/vnd.apple.mpegurl', 'cache-control': 'no-store' }
 	});
 };

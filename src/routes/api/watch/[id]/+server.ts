@@ -1,5 +1,5 @@
 import { error, json } from '@sveltejs/kit';
-import { getWatch, saveWatch, positionDecides, inOrder } from '$lib/server/watch';
+import { getWatch, saveWatch, readPatch, positionDecides, inOrder } from '$lib/server/watch';
 import { playDurationById } from '$lib/server/playduration';
 import { canSeeVideo } from '$lib/server/visibility';
 import type { RequestHandler } from './$types';
@@ -16,14 +16,9 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 	const user = locals.user;
 	// One viewer's writes for one video are applied in ARRIVAL order (watch.ts `inOrder`).
 	return inOrder(`${user.id}:${params.id}`, async () => {
-		const body = (await request.json().catch(() => ({}))) as { position?: unknown; watched?: unknown };
-		const patch: { position?: number; watched?: boolean } = {};
-		if (typeof body.position === 'number' && Number.isFinite(body.position)) {
-			patch.position = Math.max(0, body.position);
-		}
-		if (typeof body.watched === 'boolean') patch.watched = body.watched;
+		const patch = readPatch(await request.json().catch(() => null));
 		// A position that decides the flag is judged against the FILE's real length (playduration.ts).
-		saveWatch(user.id, params.id, patch, positionDecides(patch) ? await playDurationById(params.id) : undefined);
+		if (patch) saveWatch(user.id, params.id, patch, positionDecides(patch) ? await playDurationById(params.id) : undefined);
 		return json({ ok: true });
 	});
 };

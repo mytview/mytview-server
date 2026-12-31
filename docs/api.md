@@ -598,6 +598,12 @@ Tizen since 0.1.45 (2026-12-23) and Android (phone, tablet and Google TV, one sh
 GET → `{ position, watched }`. POST body `{ position?, watched? }` → merged `{ position, watched }`.
 **Server rule:** when the result is `watched`, the server forces `position = 0`, so to mark watched you
 send `{ watched: true }` and DON'T send `position: 0` yourself.
+**A bare `{ position: 0 }` is ignored (since 0.4.18)**, and the answer is the state as it was. It is what a
+player's clock reads before the video has started, so a client that reports its clock when it is paused
+or closed sent it for a film left before the first picture, and that wiped the place the viewer had.
+Send nothing in that case (an older server still stores the 0). Going back to the start needs nothing
+special: a second of playback reports a real position. To clear a resume point on purpose send
+`{ watched: false, position: 0 }`. A body that names neither field changes nothing.
 
 ### `POST /api/v1/channels/[id]/hidden`
 body `{ hidden: bool }` → `{ hidden }`. Per-user feed hide (not access control). Refresh Recent after.
@@ -807,6 +813,21 @@ encoded to AAC (stereo, 160k) while the video is still copied. **The video alone
 is a copy** (0.4.9): audio that TS can't carry (DTS, TrueHD, Opus, FLAC) or that the caller excluded is
 encoded on its own, never a reason to encode the video, so `hlsCopy` is true for any H.264/HEVC source
 whatever its soundtrack. Servers before 0.4.9 ignore `copya` and encode the whole file for such audio.
+**`&player=<name>` (added 0.4.18)** says which player is asking: a random name the player makes up for
+itself (8 to 64 letters, digits, `-` or `_`) and sends with every stream of the video it shows. When the
+same player asks for the same video with ANOTHER sound track (`&a=`), the server first ends the stream
+that player had, encoder included. Without a name the stream just left is encoded on beside the new one
+for up to a minute and holds an encoder slot, which made a second change of language slower than the
+first. Nothing else ends a stream: not the same track asked for again (players do that), and never
+another player's request. A client that sends no name is served as before.
+**`&gone=1` (added 0.4.18)** on the playlist: a part of a stream that no longer exists (paused for longer
+than the server keeps one, the server restarted, the player moved on) answers **410** where it otherwise
+answers 503, so the client asks for a new playlist at once and carries on from the same place. A 503 still
+means "wait and ask again". **Send it only for a player whose behaviour on a 410 you have measured**:
+Apple's leaves such a part out and runs through the rest of the film to its end, which then counts as
+watched. The web sends it for hls.js and for nothing else. Neither parameter is part of the signature.
+**Tell the player where to start BEFORE it loads the playlist**, where it can be told. A player that loads
+first and seeks afterwards asks for part 0 as well, and the server starts its encoder twice.
 **Copy sessions have their own pool** (`HLS_MAX_COPY_SESSIONS`, default 8): a remux costs disk and
 network, not an encoder, so it never takes one of the `HLS_MAX_SESSIONS` encoder slots (default 3 on
 CPU; 6 only while a hardware encoder is really usable, asked for AND not disproved, unless the owner
@@ -1042,9 +1063,14 @@ nothing of their own.
 - **Order is a server decision**: captions first, forced variants last. Don't re-sort.
 - **No track is `default`.** Captions are the viewer's choice; a client may remember a per-user
   preference, but must not switch them on unasked.
-- **A brand-new file may report one fewer track on its very first view.** Probing a container and
-  extracting from it are background work: they never run on a request, because a handler that waits
-  on ffprobe blocks the page behind it. The next load has the full list. Clients need do nothing.
+- **The text of a track inside the container may arrive late.** Extracting it means reading the whole
+  video: tens of seconds the first time, cached afterwards. The answer still begins at once: the
+  `WEBVTT` header, then a comment (`NOTE`) every second, then the cues. So count a timeout from the
+  last byte received, never from the request. A track that cannot be extracted breaks the connection
+  off instead of ending it, and answers 404 for ten minutes after that. Close the connection when a
+  track is no longer wanted: the server stops reading once nobody is waiting. (Before 0.4.18
+  the answer came only after the extraction, and the Android player shows no picture until every track
+  it was given has begun to answer: films with text tracks inside them took 35 seconds to start.)
 - **Two sources, one shape.** Sidecar files next to the media, and **text tracks embedded in the
   container** (extracted with ffmpeg on demand, cached). Clients cannot tell them apart and must not
   try.
@@ -1107,8 +1133,14 @@ client now implements §Subtitles.
   falls back to the default rather than reaching ffmpeg.
 - **Labels are server-owned** and include the channel layout, because a file with two Italian tracks
   otherwise renders a menu reading "Italian, Italian".
-- Switching mid-playback = a new HLS session; resume at the current position. Going BACK to the
-  default track should return to `playback.url` (direct play) rather than staying on HLS.
+- Switching mid-playback = a new HLS session; resume at the current position, and send the same
+  `&player=` name so the server ends the stream just left (§HLS above). Going BACK to the
+  default track should return to `playback.url` (direct play) rather than staying on HLS, unless this
+  device could not play the original.
+- **"The current position" is where the VIEWER is, not what the player's clock says.** While a stream is
+  starting that clock says 0. A second change of language before the first picture, or leaving the video
+  at that moment, must use (and report) the place the viewer was at, never that 0: on the web the first
+  restarted the film and the second wiped its resume point.
 - **Hide the control when the server has no live HLS** (`hlsUrl: null`): there is no way to honour a
   choice, and a dead picker is worse than none.
 - If the chosen track fails to play, fall back to the file's own track **in place**, at the same

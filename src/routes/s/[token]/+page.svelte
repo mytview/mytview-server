@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { onDestroy, tick } from 'svelte';
+	import { onDestroy, onMount, tick } from 'svelte';
 	import { fmtDuration, fmtViews, fmtDate, relDate } from '$lib/format';
 	import { watchForStuck } from '$lib/stuckVideo';
+	import { canPlayHls, OWN_PLAYER_MAX_PAUSE_MS, prefersOwnHls } from '$lib/hlsPlayer';
 	import type Hls from 'hls.js'; // type-only; lazy-imported when a video actually needs HLS
 	import { enhance } from '$app/forms';
 	import type { ActionData, PageData } from './$types';
@@ -18,10 +19,12 @@
 
 	let videoEl = $state<HTMLVideoElement>();
 	let onHls = $state(false); // playing the live-HLS fallback stream
-	let hlsNative = $state(false); // Safari/iOS: native HLS via the src attribute (vs hls.js over MSE)
+	let hlsNative = $state(false); // Safari/iOS: native HLS via the src attribute (vs hls.js over MSE: $lib/hlsPlayer)
 	let hlsInst: Hls | null = null;
 	let hlsRecoveries = 0;
 	const MAX_HLS_RECOVERIES = 3;
+	let lastPos = 0; // where the viewer is: every stream that is started begins here
+	let stayPaused = false; // …and stays paused, if it replaces one that was (Player.svelte says why)
 	let failed = $state(false); // no fallback left → fail-soft card
 	let descOpen = $state(false);
 
@@ -30,24 +33,26 @@
 	// or would play with SILENT audio and no MediaError (.mkv / Dolby-family, see preferHls) — still
 	// plays. A slimmed-down twin of Player.svelte's switchToHls.
 	async function switchToHls() {
-		if (data.state !== 'ok' || !data.hlsUrl || onHls) return;
-		if (videoEl?.canPlayType('application/vnd.apple.mpegurl')) {
-			hlsNative = true;
-			onHls = true;
-			await tick(); // let the src flip to the playlist
-			videoEl?.load();
-			videoEl?.play?.().catch(() => {});
-			return;
-		}
+		const hlsUrl = data.state === 'ok' ? data.hlsUrl : null;
+		if (!hlsUrl || !videoEl || onHls) return;
+		onHls = true;
+		videoEl.autoplay = !stayPaused; // the attribute starts whatever is loaded
+		if (prefersOwnHls(videoEl)) return playHlsItself();
 		try {
-			const { default: HlsCtor } = await import('hls.js');
-			if (!HlsCtor.isSupported()) return void (failed = true);
-			onHls = true;
+			const { default: HlsCtor } = await import('hls.js/light'); // light: Player.svelte says why
 			await tick(); // drop the <video> src before hls.js attaches
-			const inst = new HlsCtor({ fragLoadingTimeOut: 60_000, manifestLoadingTimeOut: 20_000 });
+			if (!videoEl) return; // the page was left meanwhile
+			if (!HlsCtor.isSupported()) return withoutHlsJs();
+			const inst = new HlsCtor({
+				fragLoadingTimeOut: 60_000,
+				manifestLoadingTimeOut: 20_000,
+				startPosition: lastPos > 0 ? lastPos : -1
+			});
 			hlsInst = inst;
 			inst.on(HlsCtor.Events.ERROR, (_e, d) => {
-				if (!d.fatal) return;
+				if (inst !== hlsInst) return;
+				const gone = d.response?.code === 410; // paused for longer than the server keeps a stream
+				if (!d.fatal && !gone) return;
 				if (hlsRecoveries >= MAX_HLS_RECOVERIES) {
 					inst.destroy();
 					hlsInst = null;
@@ -55,23 +60,61 @@
 					return;
 				}
 				hlsRecoveries++;
+				if (gone) setTimeout(renewHls, 0); // a new playlist is a new stream
 				// Segment 503 while the live transcode catches up → resume loading; else flush past it.
-				if (d.type === HlsCtor.ErrorTypes.NETWORK_ERROR) inst.startLoad();
+				else if (d.type === HlsCtor.ErrorTypes.NETWORK_ERROR) inst.startLoad();
 				else inst.recoverMediaError();
 			});
-			inst.loadSource(data.hlsUrl);
-			if (videoEl) inst.attachMedia(videoEl);
-			videoEl?.play?.().catch(() => {});
+			inst.loadSource(`${hlsUrl}&gone=1`); // told when the stream is over (410, contract §HLS)
+			inst.attachMedia(videoEl);
+			if (!stayPaused) videoEl.play?.().catch(() => {});
 		} catch {
-			failed = true;
+			withoutHlsJs();
 		}
+	}
+	async function playHlsItself() {
+		hlsNative = true;
+		await tick(); // let the src flip to the playlist
+		videoEl?.load();
+		if (!stayPaused) videoEl?.play?.().catch(() => {});
+	}
+	/** hls.js cannot run here, or did not load: the browser's own player where it has one. */
+	function withoutHlsJs() {
+		hlsInst?.destroy();
+		hlsInst = null;
+		if (videoEl && canPlayHls(videoEl)) void playHlsItself();
+		else failed = true;
+	}
+	/** The server no longer has this stream: a new one, from the same place. */
+	function renewHls() {
+		stayPaused = !!videoEl?.paused;
+		hlsInst?.destroy();
+		hlsInst = null;
+		onHls = false;
+		void switchToHls();
+	}
+	let pausedSince = 0; // ms; 0 = not paused
+	function onPause() {
+		pausedSince = Date.now();
+	}
+	function onPlay() {
+		const pausedFor = pausedSince ? Date.now() - pausedSince : 0;
+		pausedSince = 0;
+		stayPaused = false;
+		if (!hlsNative || pausedFor < OWN_PLAYER_MAX_PAUSE_MS) return;
+		lastPos = videoEl?.currentTime ?? 0; // 0 when the video had ended: play starts it over
+		renewHls();
+	}
+	function onTime() {
+		if (videoEl && videoEl.currentTime > 0) lastPos = videoEl.currentTime;
 	}
 
 	function onError() {
 		if (data.state !== 'ok') return;
 		if (onHls) {
 			if (hlsInst) return; // hls.js owns recovery via its ERROR handler
-			failed = true; // native (Safari) HLS has no recovery hook
+			if (hlsRecoveries++ < MAX_HLS_RECOVERIES) renewHls();
+			else failed = true;
 			return;
 		}
 		const code = videoEl?.error?.code;
@@ -96,6 +139,7 @@
 		stopStuckWatch = null;
 	}
 	function onLoadedMetadata() {
+		if (onHls && videoEl && lastPos > 0) videoEl.currentTime = lastPos;
 		endStuckWatch();
 		if (!videoEl || onHls || played || data.state !== 'ok') return;
 		stopStuckWatch = watchForStuck(videoEl, () => {
@@ -116,6 +160,12 @@
 		}
 	});
 
+	// What the <video> did before this script ran (Player.svelte `catchUp` says why that matters).
+	onMount(() => {
+		if (videoEl?.error) return onError();
+		if (videoEl && videoEl.readyState >= 1) onLoadedMetadata();
+		if (videoEl && videoEl.readyState >= 3 && !videoEl.paused) onPlaying();
+	});
 	onDestroy(() => {
 		endStuckWatch();
 		hlsInst?.destroy();
@@ -128,7 +178,9 @@
 				? hlsNative
 					? data.hlsUrl!
 					: undefined
-				: `/media/${encodeURIComponent(data.video.id)}?s=${encodeURIComponent(data.token)}`
+				: data.preferHls
+					? undefined // the original is never tried, so its first bytes are not asked for either
+					: `/media/${encodeURIComponent(data.video.id)}?s=${encodeURIComponent(data.token)}`
 			: ''
 	);
 
@@ -205,7 +257,10 @@
 							autoplay
 							playsinline
 							onerror={onError}
+							onplay={onPlay}
 							onplaying={onPlaying}
+							onpause={onPause}
+							ontimeupdate={onTime}
 							onloadedmetadata={onLoadedMetadata}
 							class={portrait
 								? 'mx-auto block max-h-[calc(100vh_-_10rem)] max-w-full rounded-lg border border-line bg-black'
